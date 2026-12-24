@@ -1,571 +1,522 @@
-# aidev_memory
+# aidev_memory API Reference
 
-独立的单桶记忆算法 SDK（Python `>=3.11`，MIT）。提供 17 个同步工具，覆盖会话、写入、消解、合并、行为提取、聚类、派生、复核和目录管理。平台应用通过记忆服务接入；模型请求、向量召回和事务提交由宿主控制。
+`aidev_memory` 是面向智能体记忆系统的纯标准库 Python 无状态算法 SDK（同步 API、零全局状态、零第三方硬依赖、不发网络请求、不直连数据库或文件系统）。
 
-- [快速开始](#快速开始)：用本地 Mock 跑通写入、消解和行为提取。
-- [NumPy 矩阵加速](#numpy-矩阵加速)：安装可选依赖、选择计算后端和运行聚类示例。
-- [一、记忆算法字段](#一记忆算法字段)：最小记录投影、过程模型和回调协议。
-- [二、SDK 函数](#二sdk-函数)：输入、输出、失败与降级约定。
-- [三、场景与触发水位](#三场景与触发水位)：12 个场景、调用顺序与平台接入示例。
-
-## 快速开始
-
-在仓库根目录执行 `python -m pip install ./src/plugins/aidev_memory`，或在记忆服务环境安装已发布的固定版本。以下示例可独立运行，无需模型服务、数据库或网络连接。
-
-```python
-from aidev_memory import (
-    AlgorithmConfig, LLMRequest, MemoryItem, RuntimeHooks,
-    extract_behavior_pattern, resolve_memory, write_memory,
-)
-
-def call_llm(request: LLMRequest) -> str:
-    # 生产环境按 prompt_name 选择模型，依次发送 system_prompt 和 user_prompt，返回原始文本。
-    assert request.prompt_name == "extract_behavior_pattern"
-    return '{"behavior_pattern":"先局部验证，再扩大范围。"}'
-
-config = AlgorithmConfig(prompt_language="zh", max_retries=2)
-attempts = []
-hooks = RuntimeHooks(on_llm_attempt=attempts.append)
-user_id = "demo"
-(cand,) = write_memory(user_id, "发布前先进行小流量验证。", config, type="experience")
-decision = resolve_memory(cand, [1.0, 0.0], [], {}, config, llm=call_llm, hooks=hooks)
-assert decision.action == "ADD"  # 空召回直接新增，无须模型判定
-
-# 模拟平台提交后回读的活跃版本，额外的平台字段会被忽略。
-record = MemoryItem.model_validate({"memory_id": "v1", "status": "active", **cand.model_dump()})
-draft = extract_behavior_pattern(record, config, llm=call_llm, hooks=hooks)
-assert draft.memory_id == "v1" and draft.behavior_pattern == "先局部验证，再扩大范围。"
-assert len(attempts) == 1 and attempts[0].raw_valid
-```
-
-### NumPy 矩阵加速
-
-与 `aidev-memory` 一致，SDK 导入时能加载 NumPy 就使用 `float64` 计算，否则自动使用纯 Python。基础安装不主动安装 NumPy；如果宿主已安装 NumPy，基础安装也会启用加速。安装后重启已有的服务进程，无需修改 `AlgorithmConfig` 或调用参数。
-
-以下安装方式任选一种：
+- **Package**: `aidev_memory==0.0.1rc3`（import name: `aidev_memory`）
+- **Requires**: Python `>=3.11,<4`
+- **Dependencies**: None（仅依赖 Python 标准库）
+- **Optional Extras**: `numpy>=1.26`（安装 `aidev_memory[numpy]` 自动启用矩阵运算加速；未安装时无损回退纯 Python 实现）
+- **Prompt Language**: **默认使用中文提示词**（`prompt_language="zh"`）；内置全量中/英双语模板，英文场景可通过 `AlgorithmConfig.for_language("en")` 一键切换
 
 ```bash
-# 在 bk-aidev-agent 仓库根目录，从源码安装加速版
-python -m pip install "./src/plugins/aidev_memory[numpy]"
+# 纯标准库最小化安装
+uv add "aidev_memory==0.0.1rc3"
 
-# 在插件目录使用 uv 开发
-uv sync --extra numpy
-
-# rc2 发布后，从测试包源安装指定版本
-python -m pip install "aidev_memory[numpy]==0.0.1rc2"
+# 生产环境推荐安装（启用 NumPy 向量聚类与 FPS 抽样加速）
+uv add "aidev_memory[numpy]==0.0.1rc3"
 ```
 
-两种后端的输入均为 `dict[str, list[float]]`，输出均为 SDK 模型或普通 Python 列表。下面的示例可在任一后端运行：
+---
+
+## 1. 架构全景与核心工具总表
+
+### 1.1 服务与算法流程封装口径
+
+SDK 按工程真实调用场景将原有的碎片化原子函数合并收敛为 **5 大无状态服务、10 个核心业务工具**（另附 `compress`、`memory_write_guide`、`compute_activity`、`fuse_rrf` 4 个纯计算辅助方法供按需单调）：
+
+- **内聚范围**：完整覆盖 `aidev-memory` 全部 **15 个核心算法流程**（包含全部 **13 套双语 LLM Prompt**、向量聚类、FPS 多样性抽样、6 级字节预算降级与无 TTL 活跃度重排）。
+- **宿主边界**：纯数据库 CRUD 操作（`memory_update` 单条编辑/删除、`catalog_browse` 目录分页查库、`memory_read` 按 ID 读取并累加引用次数）、**文本敏感信息脱敏**以及 `tenant_id` / `bucket_id` / `user_id` / `session_id` 等平台归属字段，统一由后台宿主负责，不进入本算法 SDK。
+
+```mermaid
+flowchart LR
+    subgraph OnlineWrite["一、在线写入链路"]
+        S1["1. SessionMemoryService.extract<br/>(会话压缩 + 记忆抽取)"]
+        S2["2. MemoryIngestionService.prepare_write<br/>(显式写入校验 / 自由文本抽取)"]
+        S3["3. MemoryIngestionService.resolve<br/>(记忆消解：ADD/UPDATE/SKIP 及内部合并子流程)"]
+        S1 --> S3
+        S2 --> S3
+    end
+
+    subgraph AsyncGov["二、后台四级异步治理队列 (P1 → P4)"]
+        P1["4. [P1 最高优] MemoryDerivationService.extract_behavior<br/>(经验源行为短句提取)"]
+        P2["7. [P2 次高优] MemoryDerivationService.review_derived<br/>(源失效后下游两阶段派生复核)"]
+        P3["8. [P3 变更驱动] CatalogService.update<br/>(分池规划 + 超限主题先压后拆 + 快照定稿)"]
+        P4["6. [P4 水位驱动] MemoryDerivationService.derive_automatically<br/>(同域+跨域聚类 + 自动 Dream 派生)"]
+        P1 --> P4
+        P4 --> S3
+    end
+
+    subgraph ManualAndRead["三、管理台手动整理 & 四、在线目录注入与检索"]
+        M1["5. MemoryDerivationService.derive_manually<br/>(不失效=派生 / 失效=合并)"]
+        R1["9. CatalogService.render_summary<br/>(L0 常驻目录 6 级降级渲染)"]
+        R2["10. RetrievalRerankService.rerank<br/>(检索分数 + 活跃度衰减重排)"]
+    end
+
+    S3 --> AsyncGov
+```
+
+### 1.2 10 大核心工具全景速查总表（内聚流程 · 触发水位 · 产出数量）
+
+> **触发水位调优说明**：下表「参考触发水位」完整对齐 `aidev-memory` 默认基线。**工程接入侧可根据实际业务流量、单桶记忆规模、异步队列吞吐与模型上下文窗口按需调整**（算法阈值通过 `AlgorithmConfig` 覆盖，队列调度水位由后台配置管理）。
+
+| # | 服务与工具方法 | 内聚算法流程与 Prompt（共 15 个流程 / 13 套 Prompt） | 参考触发条件与水位基线（可按需调优） | 产出内容与精确数量要求 |
+|---|---|---|---|---|
+| **1** | **`SessionMemoryService`**<br>`.extract(...)`<br>*(附 `.compress(...)` 纯计算封批)* | **2 个流程**：<br>① `preprocess_session`（会话清洗、工具结果首尾裁剪、完整轮次封批，无 LLM）<br>② `extract_session_memories`（Prompt: `extract_session_memories`） | 满足任一条件触发封批抽取：<br>• 新增完整用户轮次 `>= 10` 轮；<br>• 渲染字符累计 `>= 14000` 字；<br>• 会话空闲 `>= 600s`（10 分钟）；<br>• 会话结束 / 历史导入完成 / 显式冲刷。<br>*(默认附最近 `5` 轮历史消解指代)* | • `.extract()`：`MemoryDraft(layer="source")` 元组（混合三类记忆），**`0..N` 条**（纯寒暄无有效信息为 `0` 条）<br>• `.compress()`：**`0..M` 个批次** |
+| **2** | **`MemoryIngestionService`**<br>`.prepare_write(...)`<br>*(附 `.memory_write_guide(...)` 渲染工具描述规范)* | **1 个流程（双分支）**：<br>• `memory_write`：传 `memory_type` 走本地结构与软长度校验（无 LLM）；不传 `memory_type` 走自由文本抽取（Prompt: `extract_write_memories`，保底至少 1 条） | 用户或 Agent 显式发起记忆写入时实时触发；平台注册写入/更新工具时可调用 `.memory_write_guide()` 注入记忆类型与形成规范 | `MemoryDraft(layer="source")` 元组：<br>• 指定 `memory_type`：**固定 `1` 条**<br>• 未指定 `memory_type`：**`1..N` 条**（空数组触发校验重试，保证至少产出 1 条） |
+| **3** | **`MemoryIngestionService`**<br>`.resolve(...)`<br>*(记忆消解)* | **3 个内部流程**：<br>① `memory_resolve`（相似度过滤 + `length_usage` 长度占比注入 + `ADD/UPDATE/SKIP` 与 `update_mode` 判定，Prompt: `memory_resolve`）<br>② 隐藏子流程 `source_memory_merge`（命中 `source UPDATE` 时执行，含 `fact+append` 免重写拼接，Prompt: `source_memory_merge`）<br>③ 隐藏子流程 `derive_memory_merge`（命中 `derived UPDATE` 时执行，支撑源重选合并，Prompt: `derive_memory_merge`） | 每产生 1 条新候选草稿（会话抽取、显式写入、自动 Dream 派生）逐条实时触发：<br>• 同桶同层同类活跃记忆 Dense 召回 Top `10`，过滤余弦 `< 0.50`（无达标项免 LLM 直判 `ADD`；三字段归一化全等免 LLM 直判 `SKIP`） | `ResolveResult`：<br>• `SKIP`：`final_draft=None`（**`0` 条**）<br>• `ADD` / `UPDATE`：**固定 `1` 条**同层同类型 `final_draft`（`source UPDATE` 必带 `update_mode="append"\|"modify"`） |
+| **4** | **`MemoryDerivationService`**<br>`.extract_behavior(...)` | **1 个流程**：<br>• `extract_behavior_pattern`（提炼去领域化通用行为短句，Prompt: `extract_behavior_pattern`） | **后台队列 P1（最高优）**：仅当新增或更新 `layer="source"` 且 `memory_type="experience"` 落库时入队触发（`fact` / `user_profile` 跳过直入就绪集） | **固定 `1` 个 `BehaviorDraft`**（`behavior_pattern` 为 **`0..1` 条**短句；非经验源或无可迁移行为时为 `None`） |
+| **5** | **`MemoryDerivationService`**<br>`.derive_manually(...)`<br>*(通过 `invalidate_sources` 控制派生或合并)* | **2 类流程（对齐 `memory_organize`）**：<br>• `invalidate_sources=False` → `dream_derive`（Prompt: `dream_derive`）<br>• `invalidate_sources=True` → `source_memory_merge`（Prompt: `source_memory_merge`） | **管理台用户手动即时触发**：勾选 **`2..20` 条**活跃记忆即时执行，不受后台 30 条水位限制（支持先预览草稿再确认落库） | `ManualDeriveResult`（**派生与合并均有概率产出 `0` 条**）：<br>• **不失效（`False`，派生）**：产出 **`0..N` 条** `derived` 草稿（模型判定缺乏共性规律不符合派生条件时返回 `0` 条，原记忆全保留）<br>• **失效（`True`，合并）**：产出 **`0..N` 条** `source` 草稿（有同事项可合组时产出 `1..N` 条；模型判定彼此无关不符合合并条件时返回 **`0` 条**且 `invalidated_ids=()`，保留原记忆不作废） |
+| **6** | **`MemoryDerivationService`**<br>`.derive_automatically(...)` | **3 个流程**：<br>① `dream_cluster_in_domain`（同域余弦 DBSCAN 粗聚 `0.55` → 超 `12` 条 `0.65` 细分 → `>= 0.92` 去重）<br>② `dream_cluster_cross_domain`（跨域经验 `cos(行为)>0.70` 且 `cos(正文)<0.60` 连通分量）<br>③ `dream_derive`（逐组归纳，Prompt: `dream_derive`） | **后台队列 P4（最低优，累计水位触发）**：桶内未消费的不同活跃就绪源记忆 **`len(ready_source_ids) >= 30` 条**且无 P1–P3 待办时触发（每种子召回 Top `50` 组局部池，单证据组 `2..20` 条） | `AutoDeriveResult`：<br>• 证据组 `groups`：**`0..G` 组**<br>• 待消解草稿 `candidates`：汇总 **`0..N` 条** `MemoryDraft(layer="derived")`（后续由宿主逐条送入工具 #3 `resolve`） |
+| **7** | **`MemoryDerivationService`**<br>`.review_derived(...)` | **1 个两阶段流程**：<br>• `dream_review`（支撑源门槛与跨域双阈值前置短路 → 阶段 1 判定 Prompt: `dream_review` → 阶段 2 改写 Prompt: `dream_review_rewrite`） | **后台队列 P2（次高优，事件触发）**：当 `source` 因 `modify` 修改、合并或删除失效时，对其支撑的活跃 `derived` 触发（`update_mode="append"` 静默换绑免触发；新经验源未跑完 P1 时延后） | **固定 `1` 份 `ReviewPlan`**（动作 `RETAIN` / `UPDATE` / `INVALIDATE`；仅 `UPDATE` 携带 `1` 份替换正文） |
+| **8** | **`CatalogService`**<br>`.update(...)` | **4 个串联子流程（对齐 `catalog_update`）**：<br>① 普通池/画像池余弦 `>= 0.50` 聚类分批（`<= 8` 条）与滚动归属规划 + 失败拆单重放（Prompt: `catalog_update_plan`）<br>② 超限主题阶段 1：`source+derived` 余弦 `>= 0.80` 按周合并（Prompt: `source_memory_merge`）<br>③ 超限主题阶段 2：FPS 抽样 `1 -> 2..6` 拆分 + `fixed` 重分配 + 异常原子回滚（Prompt: `catalog_split_topic` + `catalog_update_plan`）<br>④ 自底向上摘要刷新与无重无漏定稿（Prompt: `catalog_update_topic` / `catalog_update_domain`） | **后台队列 P3（变更驱动增量触发）**：桶内记忆发生增/改/失效或有 `unassigned_ids` 时触发。<br>• **超限主题治理水位**：二级主题活跃成员 **`> 40` 条**（`memory-lengths.yaml` 共享配置为 `50`，可按需调整；普通域上限默认 `15` 个主题，画像域豁免上限） | **固定 `1` 份 `CatalogSnapshotResult`**（含无重无漏覆盖活跃记忆的 `CatalogSnapshot`；无实质变化时直接复用 `baseline` 且 `changed=False`；阶段 2 单次拆分产出 `0` 或 `2..6` 个子主题） |
+| **9** | **`CatalogService`**<br>`.render_summary(...)`<br>*(配 `ToolHandleMap`)* | **1 个流程**：<br>• `catalog_render`（带 `[N]` 条数标注与会话短句柄替换的 6 级 UTF-8 字节预算降级渲染，无 LLM） | 在线对话构建 System Prompt 时实时调用（默认预算 `catalog_max_bytes=8000` 字节，设 `0` 关闭） | **固定 `1` 段字符串**（严格 `<= max_bytes` UTF-8 字节；空目录或预算为 `0` 时返回 `""`） |
+| **10** | **`RetrievalRerankService`**<br>`.rerank(...)`<br>*(附 `.fuse_rrf` / `.compute_activity`)* | **2 个打分排序流程（对齐 `memory_search` 重排，无 LLM）**：<br>① 多路召回加权 RRF 融合（`rrf_k=60`）<br>② 无 TTL 活跃度衰减评分（引用强度 `0.70` × `180` 天闲置衰减 + 创建时效 `0.30` × `365` 天衰减）与 `5%` 相关性等价段重排 | 在线检索召回候选集后实时调用（推荐每路初始召回 `max(30, 3 * top_k)`，`dense=1.0, bm25=0.8`） | `RankedMemory` 元组（含 `1..K` 排名、`activity_score` 与重算 `final_score`），**`0..min(len(candidates), top_k)` 条** |
+
+---
+
+## 2. 公共协议、短句柄与输出兜底
+
+本 SDK 严格遵循 `aidev_agent` 分层门面规范：包根 `aidev_memory/__init__.py` 仅保留 `__version__`，不重导出业务符号；调用方统一从 `protocols`、`telemetry`、`enums`、`exceptions` 及 `services.<capability>` 导入。
 
 ```python
-from aidev_memory import AlgorithmConfig, cluster_in_domain_sources
-
-vectors = {"a": [1.0, 0.0], "b": [0.8, 0.6]}
-groups = cluster_in_domain_sources(["a"], vectors, AlgorithmConfig())
-assert groups[0].sources == ["a", "b"]
-```
-
-同域聚类和目录分批使用矩阵乘法计算余弦邻域、质心排序、噪声归组、簇内去重、孤立点配对和拆分原型得分。大矩阵按行分块，DBSCAN 的核心点邻域使用位图保存。跨域聚类与证据复验只对候选对做行为、正文双向量点积。`resolve_memory` 沿用原仓的标量计算。
-
-两种后端使用相同阈值、比较符和排序规则。浮点归约顺序可能影响紧贴阈值的样本；对照 Host/Bench 时应保持两边的 NumPy 安装状态和版本一致。输入维度不一致会报错，不触发后端切换。
-
-## 总体架构与边界
-
-- **核心边界**：平台负责取数、鉴权、调度、并发与单事务提交；SDK 负责单桶无状态算法计算，不持有数据库连接、存储端口、任务队列或跨请求状态，仅通过回调发起单次 LLM 请求。
-- **仓库协作**：平台记忆服务安装并调用 `bk-aidev-agent` 发布的 `aidev_memory`；`aidev-memory` 仓库的本地 Host 与 Bench 保持独立运行用于算法迭代评测，与 SDK 保持核心算法、Prompt 与契约同步。
-- **包约束**：Python `>=3.11,<4`，基础依赖 `pydantic>=2.11.7,<3`、`PyYAML>=6.0`，可选依赖 `numpy>=1.26`。无框架和数据库驱动依赖，同步 API，独立发版。
-
-```text
-src/plugins/aidev_memory/aidev_memory/
-├── __init__.py              # 导出 17 个稳定工具、精简模型与回调协议
-├── models.py / catalog_models.py / config.py    # 精简输入/输出模型、AlgorithmConfig
-├── runtime.py               # LLMRequest / LLMInvoker / RuntimeHooks / 重试与取消
-├── prompts/{zh,en}/         # 随包分发的 13 份任务模板 + 1 份记忆类型规范
-├── prompt_loader.py         # system/user 双消息渲染、短句柄映射、JSON 兜底校验
-├── output_fallbacks.py      # JSON 结构修复、软截断和单次追踪
-├── byte_budget.py           # UTF-8 字节预算与安全截断
-├── clustering/              # 独立纯计算聚类模块（无 DB、无 LLM、无状态）
-│   ├── vectors.py           # NumPy / 纯 Python 双后端：单位化、分块点积、质心、去重、余弦 DBSCAN
-│   ├── dream.py             # 同域源聚类、跨域经验碰撞分组
-│   └── catalog.py           # 待归类记忆分批、超限主题记忆合并分批、拆分归组
-└── tools/
-    ├── session.py           # extract_session_memories（内置清洗、脱敏与封批）
-    ├── write.py             # write_memory / resolve_memory
-    ├── merge.py             # merge_source_memories / merge_derived_memories
-    ├── dream.py             # extract_behavior_pattern / derive_memories / review_derived_memory
-    ├── catalog.py           # plan_catalog_assignments / propose_topic_split / finalize_catalog_snapshot
-    ├── catalog_summary.py   # 节点摘要刷新与预算控制
-    └── catalog_render.py    # render_catalog_summary / ToolHandleMap
-```
-
-平台的 `MemoryStore`、`VectorAndLexicalIndex`、`CatalogStore`、`LLMClient`、`Embedder` 五个端口保留在宿主适配层。平台先按 `user` / `agent_private` / `shared` 做桶路由、权限与活跃态过滤，再传入本次计算的记录、向量或快照；仅将 `LLMClient` 包装为 `LLMInvoker`。SDK 不连接存储，不启动线程池，也不自动推进游标。审批、人工编辑保护、幂等、配额和失败重调度由平台负责。
-
----
-
-## 一、记忆算法字段
-
-### 1.1 记忆条目读取字段（`MemoryItem`）
-
-用 `MemoryItem.model_validate(record)` 将平台记录转换为算法输入，忽略顶层额外字段；**平台只需补齐所调工具实际读取的字段**，未读字段可不传：
-
-| 字段 | 类型 | 实际读取该字段的 SDK 工具 | 必填 / 缺省说明 |
-| --- | --- | --- | --- |
-| `memory_id` | `str` | 使用记录的工具；向量分组函数仅需传 ID 和向量 | 必填（合并新候选固定传 `"candidate"`） |
-| `layer` | `"source" \| "derived"` | `resolve_memory`、`merge_*`、`extract_behavior_pattern`、`derive_memories`、`review_derived_memory`、`plan_catalog_assignments` | 必填（`resolve_memory` 据此决定 `UPDATE` 下游分流） |
-| `type` | `"user_profile" \| "fact" \| "experience"` | `resolve_memory`、`merge_*`、`extract_behavior_pattern`、`derive_memories`、`review_derived_memory`、目录工具 | 必填（决定字符上限、类型规范与分池） |
-| `body.content` | `str` | 所有文本 / LLM 工具 | 必填（`embed_text` 由 `content + conditions` 拼接） |
-| `body.conditions` | `str \| None` | `resolve_memory`、`merge_*`、`extract_behavior_pattern`、`derive_memories`、`review_derived_memory`、`plan_catalog_assignments`、`finalize_catalog_snapshot` | 可选；仅 `experience` 允许非空 |
-| `body.details` | `str \| None` | `resolve_memory`、`merge_source_memories`、`cluster_topic_memories_for_merge`（过滤超长明细） | 可选；仅 `fact` 允许非空；行为/派生/复核/目录规划均**不读** |
-| `from_refs` | `list[str]` | `review_derived_memory`、`merge_derived_memories` | 派生复核和跨域合并的候选证据回退需要传入 |
-| `derive_mode` | `"in_domain" \| "cross_domain" \| None` | `merge_derived_memories`、`review_derived_memory` | 仅派生合并与复核必填 |
-| `created_at` | `datetime`（UTC） | `merge_*`（新旧排序）、`cluster_topic_memories_for_merge`（按周分批）、`propose_topic_split`（等距抽样） | 上述工具需传；新候选缺省取 `now`，其余工具可不传 |
-| `access_count`、`last_accessed_at` | `int`、`datetime \| None` | 仅 `merge_source_memories`（算引用+时间保留分） | 可选；缺省按 `0 / None` 退化为纯时间衰减 |
-| `status`、`to_refs`、`invalid_reason`、`updated_at`、`source_type`、`user_id`、`source_session_ids` | — | **SDK 算法逻辑不读取**（`user_id`、`source_session_ids` 仅在抽取与写入产出候选时原样透传） | 全部由平台侧负责鉴权、活跃过滤、版本链追踪与落库 |
-
-### 1.2 核心过程结构与目录结构
-
-| 模型 | 核心字段 | 用途 |
-| --- | --- | --- |
-| `SessionMessage` | `role`（`user/assistant/tool`）、`content`；可选 `message_id`、`tool_calls`、`tool_call_id`、`tool_name` | 会话抽取输入消息 |
-| `MemoryCandidate` | `layer`, `type`, `source_type`, `user_id`, `derive_mode`, `body`, `source_session_ids`, `from_refs` | 抽取/写入/派生产出的待消解候选（`derived` 仅 `user_profile/experience` 且 `from_refs` 非空） |
-| `DreamSourceGroup` | `derive_mode`, `target_types`, `sources: list[str]` | 同域/跨域聚类产出的证据组 |
-| `CatalogWorkTree` | `baseline_snapshot_id`, `domains`, `topics`, `new_topic_ids`, `grown_topic_ids` | 目录整理期间显式传入/传出的可序列化工作树 |
-| `CatalogSnapshot` | `snapshot_id`, `user_id`, `domains: list[CatalogDomain]`, `topics: list[CatalogTopic]`, `unassigned_ids`, `created_at` | 两级目录快照（领域 → 主题），全量无重无漏覆盖活跃记忆 |
-
-### 1.3 LLM 回调与运行钩子
-
-下面是协议摘要，实际接入从 `aidev_memory` 导入，无需重复定义。
-
-```python
-@dataclass(frozen=True)
-class LLMRequest:
-    prompt_name: str      # 13 个任务模板名之一，供平台按任务路由模型预设
-    system_prompt: str    # 系统指令（已展开类型规范与长度约束）
-    user_prompt: str      # 结构化输入（使用局部短句柄，不暴露真实 UUID）
-
-LLMInvoker = Callable[[LLMRequest], str]  # 单次同步请求，底层 max_retries=0，失败直接抛异常
-
-@dataclass(frozen=True)
-class RuntimeHooks:
-    check_cancelled: Callable[[], None] | None = None
-    fatal_exceptions: tuple[type[BaseException], ...] = ()
-    map_ordered: Callable[[Callable[[T], R], list[T], int], list[R]] | None = None
-    on_llm_attempt: Callable[[LLMAttempt], None] | None = None  # 报任务名/次数/耗时/字节/状态/raw_valid/fallbacks_applied，不报原文
-```
-
-- `AlgorithmConfig` 默认 `max_retries=2`（含首次共 3 次机会）、`retry_backoff_seconds=0.0`（设为正值时按失败次数线性退避）、`max_concurrency=1`。多批会话并行由宿主提供 `map_ordered`，应按输入顺序返回。`prompt_language` 可选 `zh` 或 `en`。
-- `LLMError.last_error` 保存最后一次调用或校验异常。`LLMAttempt.attempt` 从 1 开始，`status` 为 `succeeded` 或 `failed`；`prompt_bytes` 按 system 和 user 文本 UTF-8 字节总数计算。`raw_valid` 只在未经修复且校验通过时为真。指标回调不包含原文。
-- 网络错误、JSON 解析与 Schema 校验共用 SDK 重试预算；`check_cancelled` 和 `fatal_exceptions` 原样上抛，不重试、不降级。
-- 合法空结果（`[]` / `null`）与调用失败严格分离；两层兜底与重试耗尽边界见 **2.3 节**。
-
----
-
-## 二、SDK 函数
-
-全量函数统一采用 **`<动词>_<明确对象>`** 命名。11 个工具可调用模型，6 个工具只做本地计算。正式 `memory_id` 与版本由平台在事务中生成。
-
-> **不在本版 SDK 实现的部分**：`memory_update`（单条直接更新/失效）与 `memory_search` / `catalog_browse` / `memory_read`（记忆检索与读取）由平台直接实现。
-> **跨域范围澄清**：行为提取与跨域碰撞**仅针对 `experience` 源记忆**，`fact` 与 `user_profile` 跳过行为提取，仅参与同域聚类（`cluster_in_domain_sources`）。
-
-### 2.1 函数总览表
-
-| 分组 | # | SDK 函数名 | 原 Core 对应 | LLM | 功能说明 |
-| --- | --- | --- | --- | --- | --- |
-| **会话与写入** | 1 | `extract_session_memories` | `preprocess_session` + `extract_session_memories` | 是 | 清洗脱敏会话消息、按轮次/字数封批并抽取候选源记忆 |
-| | 2 | `write_memory` | `memory_write` | 可选 | 校验结构化写入或从纯文本规范化抽取候选源记忆 |
-| **消解与合并** | 3 | `resolve_memory` | `memory_resolve` | 是 | 按层级（`source`/`derived`）比对同层同类 Top-K，判定 `ADD/UPDATE/SKIP` |
-| | 4 | `merge_source_memories` | `source_memory_merge` | 是 | 无损合并记忆为 1 条或 0..N 条源草稿（供 `source` 消解、手动合并、主题压缩） |
-| | 5 | `merge_derived_memories` | `derive_memory_merge` | 是 | 合并同类型派生记忆并重选精简支撑源（供 `derived` 消解） |
-| **行为、聚类、派生与复核** | 6 | `extract_behavior_pattern` | `extract_behavior_pattern` | 是 | 仅为 `experience` 源提炼去领域化行为模式短句 |
-| | 7 | `cluster_in_domain_sources` | `dream_cluster_in_domain` | 否 | 对全类型活跃源做两阶段同域正文聚类分组 |
-| | 8 | `cluster_cross_domain_experiences` | `dream_cluster_cross_domain` | 否 | 仅对 `experience` 源做跨域行为碰撞分组 |
-| | 9 | `derive_memories` | `dream_derive` | 是 | 从单组活跃源归纳派生记忆候选（不内部消解） |
-| | 10 | `review_derived_memory` | `dream_review` | 是 | 源失效后两阶段复核下游活跃派生记忆 |
-| **目录整理与渲染** | 11 | `cluster_memories_for_catalog` | `catalog_build._cluster_batches` | 否 | 对待归类记忆分池聚类分批，供目录规划 |
-| | 12 | `plan_catalog_assignments` | `catalog_build._plan_batch` | 是 | 为单批记忆规划两级目录归属并补新节点初始摘要 |
-| | 13 | `cluster_topic_memories_for_merge` | `catalog_build._compact_topic` | 否 | 对超限主题内高相似记忆按自然周聚类分批，供合并压缩 |
-| | 14 | `propose_topic_split` | `catalog_build._split_topic` | 是 | 判断超限主题是否拆分为两个同级兄弟主题并输出原型 |
-| | 15 | `assign_split_topic_members` | `catalog_build._split_topic` | 否 | 按原型向量相似度将主题全员分配到两个子主题 |
-| | 16 | `finalize_catalog_snapshot` | `catalog_update`（收窄） | 按需 | 删空节点、按需刷新摘要并校验输出两级目录快照 |
-| | 17 | `render_catalog_summary` | `catalog_render` | 否 | 按 UTF-8 字节预算 6 级渐进降级渲染常驻目录摘要 |
-
-### 2.2 逐函数输入、处理流程与输出
-
-> 带 LLM 函数均接收通用末尾参数 `config: AlgorithmConfig, *, llm: LLMInvoker, hooks: RuntimeHooks | None = None`（下文省略）。向量参数统一为 `dict[str, list[float]]`。
-
-#### A. 会话与写入
-
-1. **`extract_session_memories`**（Prompt：`extract_session_memories`）
-   - **输入**：`session_id`、`session_date`（`YYYY-MM-DD | None`）、`messages: Sequence[SessionMessage]`、`trigger_reason`（`turn_threshold | char_threshold | idle_timeout | import_end | manual`）、`user_id`（透传）、可选 `history / internal_message_ids / memory_tool_names / no_detail_message_ids / redact_text / elapsed_idle_seconds`。
-   - **流程**：过滤内部消息与记忆工具回执 → 凭据脱敏与裁剪（保护 `user` 原文）→ 按完整用户轮次切批并滚动附带最近 5 轮历史 → 逐批（多批可走 `hooks.map_ordered`）调 LLM 抽取并逐条校验、脱敏截断 `fact.details`、补 `source_session_ids=[session_id]`。
-   - **输出**：`SessionExtractResult(candidates: list[MemoryCandidate], consumed_message_ids: list[str], remaining_messages: list[SessionMessage])`（未满阈值的尾部消息由平台保留）。
-
-2. **`write_memory`**（指定 `type` 无 LLM；`type=None` 走 Prompt：`extract_write_memories`）
-   - **输入**：`user_id`、`content`；可选 `type / details / conditions / write_date / source_session_ids`。
-   - **流程**：指定 `type` 时校验字段归属、对正文和条件做软截断、对 `fact.details` 脱敏并截断，返回 1 条。平台应在传入结构化正文和条件前完成敏感信息过滤。`type=None` 时拒绝非空 `details/conditions`，正文脱敏后调 LLM 拆解规范化。
-   - **输出**：`list[MemoryCandidate]`（0..N 条 `layer="source", source_type="user_write"`）。
-
-#### B. 消解与合并
-
-3. **`resolve_memory`**（Prompt：`memory_resolve`）
-   - **输入**：`candidate`（**须明确 `layer ∈ {"source", "derived"}`**，读 `layer, type, body`）、`candidate_vector`、`recalled_matches`（平台按同桶、**同层**、同类型召回并过滤后的活跃 Top-K，读 `memory_id, layer, type, body`）、`match_vectors`。
-   - **流程**：平台校验归属，SDK 校验同层同类 → 归一化全等直 `SKIP` → 两侧向量可用时按 `cos >= resolve_min_sim (0.50)` 过滤，缺向量时保留给模型判断 → 无候选直 `ADD`；否则短句柄调 LLM 判定并校验目标在召回集内。
-   - **输出**：`ResolveDecision(action: "ADD" | "UPDATE" | "SKIP", target_memory_id: str | None)`。
-   - **`UPDATE` 按 `candidate.layer` 下游分流**：
-     - `source` → 调 `merge_source_memories(..., target_type=candidate.type)`，落库后 `from_refs=[target.memory_id]`；
-     - `derived` → 平台补取双方活跃支撑源并集（跨域补双向量）→ 调 `merge_derived_memories` 合并正文并重选 `from_refs`，落库并更新支撑源 `to_refs`。
-
-4. **`merge_source_memories`**（Prompt：`source_memory_merge`）
-   - **输入**：`items: Sequence[tuple[str, MemoryItem | MemoryCandidate]]`（≥2 条，读 `layer, type, body, created_at`，可选 `access_count, last_accessed_at`）、可选 `target_type / allowed_types / now`。两类合并均用 `("candidate", cand)` 表示尚未入库的新候选。
-   - **流程**：按 `created_at` 升序排列并算保留分 → 调 LLM 合并 → 校验类型、`from_refs` ≥2 且跨条互斥 → 处理 `fact.details`。
-   - **输出**：`list[MergedSourceDraft]`（含 `type, body, from_refs`；指定 `target_type` 返回 1 条，未指定返回 0..N 条）。
-
-5. **`merge_derived_memories`**（Prompt：`derive_memory_merge`）
-   - **输入**：`target_type`（`user_profile | experience`）、`derive_mode`、`items`（≥2 条同类型派生，读 `layer, type, body, created_at`）、`candidate_sources`（双方活跃支撑源并集，读 `memory_id, type, body.content, body.conditions`）、跨域时加传 `behavior_vectors` 与 `content_vectors`、可选 `min_sources / now`。
-   - **流程**：校验活跃源数 `>= min_sources` → 调 LLM 合并正文并重选精简 `from_refs` → 跨域复验双阈值，不达标则回退到候选自身达标的 `from_refs`。
-   - **输出**：`MergedDerivedDraft(body: MemoryBody, from_refs: list[str])`。
-
-#### C. 行为提取、独立聚类、派生与复核
-
-6. **`extract_behavior_pattern`**（Prompt：`extract_behavior_pattern`）
-   - **输入**：`source`（活跃 `experience` 源，读 `memory_id, layer, type, body.content, body.conditions`）。
-   - **流程**：校验 `layer=="source"` 且 `type=="experience"` → 调 LLM 提炼去领域化行为短句 → 长度校验。
-   - **输出**：`BehaviorDraft(memory_id: str, behavior_pattern: str | None)`。
-
-7. **`cluster_in_domain_sources`**（纯计算，位于 `clustering/`）
-   - **输入**：`seed_memory_ids`（全类型活跃源种子）、`pool_vectors`（平台按种子召回 Top-50 合并后的局部候选池正文向量）。
-   - **流程**：余弦 DBSCAN 粗聚（`≥0.55`）→ 簇 `>12` 收紧（`≥0.65`）细分并归并噪声 → 保留含种子的簇 → 簇内去重（`≥0.92`）并截断至 `≤20` 条。
-   - **输出**：`list[DreamSourceGroup]`（`derive_mode="in_domain"`, `target_types=["user_profile", "experience"]`, `len(sources)>=2`）。
-
-8. **`cluster_cross_domain_experiences`**（纯计算，位于 `clustering/`）
-   - **输入**：`seed_memory_ids`（仅活跃 `experience` 源）、`seed_neighbors`（每个种子的行为 Top-50 活跃 `experience` 近邻 ID）、`behavior_vectors`、`content_vectors`。
-   - **流程**：对 `(seed, neighbor)` 满足 `cos(behavior) > 0.70` 且 `cos(content) < 0.60` 连无向边 → 提取连通分量 → 按行为相似度截取 `≤20` 条。
-   - **输出**：`list[DreamSourceGroup]`（`derive_mode="cross_domain"`, `target_types=["experience"]`, `len(sources)>=2`）。
-
-9. **`derive_memories`**（Prompt：`dream_derive`）
-   - **输入**：`group: DreamSourceGroup`、`sources`（对应活跃源，读 `memory_id, type, body.content, body.conditions`）、`user_id`（透传）、可选 `min_sources`。
-   - **流程**：校验门槛（`≥2`）与类型约束 → 短句柄调 LLM 归纳 → 逐条校验正文与证据数（违规单条剔除）→ 还原真实 `from_refs`。
-   - **输出**：`list[MemoryCandidate]`（0..N 条 `layer="derived", source_type="auto_dream"`，不内部消解）。
-
-10. **`review_derived_memory`**（Prompt：`dream_review`，仅 `UPDATE` 追加 `dream_review_rewrite`）
-    - **输入**：`derived`（读 `memory_id, layer, type, derive_mode, from_refs, body.content, body.conditions`）、`eligible_sources`（平台沿 `updated/merged` 链追溯的活跃源，读 `memory_id, type, body.content, body.conditions`）、跨域时加传 `behavior_vectors` 与 `content_vectors`。
-    - **流程**：前置校验数量门槛与跨域双阈值（不达标直判 `INVALIDATE`）→ 阶段一调 LLM 判定 → 后端复验选中证据（不足转 `INVALIDATE`）→ 仅 `UPDATE` 调阶段二改写。
-    - **输出**：`ReviewPlan(action: "RETAIN" | "UPDATE" | "INVALIDATE", selected_from_refs: list[str], replacement_body: MemoryBody | None, reason: str)`。
-
-#### D. 目录整理与常驻渲染
-
-11. **`cluster_memories_for_catalog`**（纯计算，位于 `clustering/`）
-    - **输入**：`pending_records`（待归类活跃记忆，读 `memory_id, type`）、`vectors`（正文向量）。
-    - **流程**：拆普通池（`fact/experience`）与画像池（`user_profile`）→ 各池余弦 DBSCAN（`≥0.50`）→ 大簇按质心降序切批（`≤8` 条），孤立点贪心打包，缺向量顺切，零丢弃。
-    - **输出**：`CatalogPlanBatches(ordinary_batches: list[list[str]], profile_batches: list[list[str]])`。
-
-12. **`plan_catalog_assignments`**（Prompt：`catalog_update_plan`，新节点按需 `catalog_update_topic / domain`）
-    - **输入**：`tree: CatalogWorkTree`、`pool: "ordinary" | "profile"`、`batch_records`（读 `memory_id, layer, type, body.content, body.conditions`）、可选 `candidate_topic_ids`（超 `18000B` 时平台召回的 Top-30 候选主题）。
-    - **流程**：构造当前池目录树（超预算先裁剪骨架，仍超二分拆批）→ 调 LLM 归类（画像固定入唯一画像域）→ 归一化名称去重复用 → 为新节点补初始摘要供下批引用。
-    - **输出**：`CatalogPlanStepResult(tree: CatalogWorkTree, unassigned_ids: list[str])`。
-
-13. **`cluster_topic_memories_for_merge`**（纯计算，位于 `clustering/`）
-    - **输入**：`topic_records`（单个超限主题活跃成员，读 `memory_id, body.details, created_at`）、`vectors`（正文向量）。
-    - **流程**：跳过 `len(details) > 0.6 × fact_details_max_chars` 的长明细项 → 余弦 DBSCAN（`≥0.80`）→ 簇内按时间升序并优先保持 ISO 自然周连续切分为 `2..12` 条的批次。
-    - **输出**：`list[list[str]]`（待合并 `memory_id` 批次）。
-
-14. **`propose_topic_split`**（Prompt：`catalog_split_topic`）
-    - **输入**：`topic_name`、`topic_records`（读 `memory_id, type, body.content, created_at`）、`sibling_topic_names`。
-    - **流程**：按 `created_at` 等距抽样最多 25 条（正文截短至 180 字）→ 调 LLM 判断是否同级二分 → 校验不与兄弟主题重名。
-    - **输出**：`TopicSplitDecision(split: bool, topic_a: TopicSpec | None, topic_b: TopicSpec | None)`（`TopicSpec` 含 `name, summary`）。
-
-15. **`assign_split_topic_members`**（纯计算，位于 `clustering/`）
-    - **输入**：`member_ids`、`member_vectors`、`prototype_a`、`prototype_b`（平台对两原型的 `name + "\n" + summary` 编码所得）。
-    - **流程**：按余弦相似度将全员就近归入 A/B（缺向量归 A）→ 校验两组均 `>= 10` 条。
-    - **输出**：`TopicSplitAssignment(accepted: bool, group_a: list[str], group_b: list[str])`。
-
-16. **`finalize_catalog_snapshot`**（Prompt：按需 `catalog_update_topic / domain`）
-    - **输入**：`tree: CatalogWorkTree`、`user_id`、`records_by_id`（需刷新摘要的主题成员，读 `memory_id, layer, type, body.content, body.conditions`）、`unassigned_ids`、`expected_active_ids`、`baseline: CatalogSnapshot | None`。
-    - **流程**：删空节点 → 自底向上刷新有变更的主题/领域摘要（重试耗尽走确定性兜底）→ 校验 `topics ∪ unassigned_ids == expected_active_ids` 无重无漏 → 无变化复用 `baseline`。
-    - **输出**：`CatalogSnapshotResult(snapshot: CatalogSnapshot, changed: bool)`。
-
-17. **`render_catalog_summary`**（无 LLM）
-    - **输入**：`snapshot: CatalogSnapshot | None`、可选 `ranked_domain_ids`（带 `query` 时平台按领域向量召回的排序）、`max_bytes`、`handle_map`。
-    - **流程**：按 `min(max_bytes, catalog_max_bytes)` 执行 6 级渐进降级（完整摘要 → 领域全摘要+主题渐填 → 完整骨架+领域渐填 → 仅领域+渐填 → 仅领域名 → 浏览提示或空串）。
-    - **输出**：`str`（严格不超过 UTF-8 字节预算）。
-
-### 2.3 输出校验、兜底与异常约定（对齐 `output_fallbacks.py`）
-
-格式修复、重试耗尽和合法空结果分别处理。只有成功提交后才能推进游标或清理待办。**取消检查（`check_cancelled`）与致命异常（`fatal_exceptions`）在任意层级均不重试、不降级，原样上抛。**
-
-#### 第一层：LLM 解析与校验期兜底（全部 11 个 LLM 工具统一内置）
-
-模型返回文本后，SDK 先走严格解析与校验；不合规时按对应任务和错误类型应用以下 11 项中的适用策略，并在 `LLMAttempt` 中记录 `fallbacks_applied`（命中任一项即 `raw_valid=False`，便于平台监控 Prompt 合规率）；修复后仍不通过才消耗重试预算：
-
-| 类别 | 内置兜底策略 | 适用范围 |
-| --- | --- | --- |
-| **JSON 语法修复** | `strip_markdown_fence`（剥离 Markdown JSON 围栏）、`extract_trailing_json`（剥离前置说明提取末尾 JSON）、`append_missing_closing_brace`（补全顶层对象末尾缺失的单个 `}`） | 全部 11 个 LLM 工具 |
-| **容器与结构修复** | `unwrap_singleton_list`（解包 `[{...}]`）、`wrap_list_container`（裸 `[...]` 补根键 `memories`/`assignments`）、`wrap_singleton_memory`（源合并单条裸对象 `{...}` 包为 `{"memories":[...]}`） | 全部 / 列表型工具 / `merge_source_memories` |
-| **字段级容错** | `ignore_resolve_extra_keys`（忽略多余回显键 `Content`/`thought`）、`fill_review_rewrite_type`（改写省略 `type` 时回填原类型）、`ignore_empty_catalog_group`（忽略 `memory_ids: []` 空分组） | `resolve_memory` / `review_derived_memory` / `plan_catalog_assignments` |
-| **长度与条目容错** | `soft_truncate_chars`（超出软字符上限时按句末/换行/空格边界软截断，不报错重试）、`drop_invalid_items`（列表输出剔除不合规单条，保留同批合法项） | 文本字段 / `extract_session_memories`、`write_memory`、`derive_memories` |
-
-#### 第二层：重试耗尽与边界输入的返回契约（按工具分类）
-
-| 分类 | 工具列表 | 重试耗尽 / 异常输入时的行为 | 平台侧对应动作 |
-| --- | --- | --- | --- |
-| **LLM 失败后做业务降级（3 个）** | `plan_catalog_assignments` | 超字节预算先裁剪骨架再二分拆批；部分分组非法时保留合法项，其余入 `unassigned_ids`；整批耗尽返回空分配 + 全量 `unassigned_ids`；新节点初始摘要耗尽走 `fallback_catalog_summary` | 继续后续批次，`unassigned_ids` 留待下轮补归类 |
-| | `propose_topic_split` | 超预算或重试耗尽时降级返回 `split=False` | 跳过本次拆分，保持原主题不变 |
-| | `finalize_catalog_snapshot` | 节点摘要重试耗尽走 `fallback_catalog_summary`（有旧摘要沿用旧摘要；首次创建用固定画像文案或首条成员截断）；若最终覆盖校验 `topics ∪ unassigned_ids != expected_active_ids` 仍抛 `RuntimeError` | 正常发布降级摘要快照；覆盖校验异常时放弃发布并告警 |
-| **LLM 失败后必须抛异常（8 个）** | `extract_session_memories`、`write_memory`、`resolve_memory`、`merge_source_memories`、`merge_derived_memories`、`extract_behavior_pattern`、`derive_memories`、`review_derived_memory` | 校验期兜底后仍失败且重试耗尽时**直接抛异常**，不猜测结果（消解不默认 `ADD/SKIP`，复核不默认 `INVALIDATE`）。注：业务规则确定性分支不属于异常——如 `merge_derived_memories` 跨域重选 `from_refs` 不达标时回退至候选自身达标 `from_refs`；`review_derived_memory` 支撑源数量或跨域双阈值不足时确定性返回 `INVALIDATE` | 保留会话游标 / 回滚写入 / 保留后台待办队列等待退避重试（场景 10 主题压缩由平台外层捕获单批异常并跳过该批） |
-| **纯计算工具（6 个）** | `cluster_in_domain_sources`、`cluster_cross_domain_experiences`、`cluster_memories_for_catalog`、`cluster_topic_memories_for_merge`、`assign_split_topic_members`、`render_catalog_summary` | 业务边界做确定性退化（空输入/不足门槛返空簇；`cluster_memories_for_catalog` 缺向量顺序打包零丢弃；`assign_split_topic_members` 子簇 `<10` 返回 `accepted=False`；`render_catalog_summary` 6 级字节降级保证 `<= max_bytes`）；程序级非法入参（向量维度不一致、非法类型枚举、`min_sources<2` 等）直接抛 `ValueError` | 按返回值继续流程；非法入参按 Bug 告警修复 |
-
----
-
-## 三、场景与触发水位
-
-下文为**平台编排伪代码**。按需从 `aidev_memory` 导入同名工具和模型；`platform.*`、`state`、`baseline`、`resolve_and_commit` 等由接入方提供，`config`、`call_llm`、`hooks` 见快速开始（实际网关需覆盖所有使用的任务）。SDK 不负责判断后台任务的优先级。
-
-### 3.1 12 个记忆场景与触发水位总览
-
-> 括号内为 `configs/shared/memory-lengths.yaml`（算法仓 Host/Bench 运行配置，SDK 不会读取该文件）对 `AlgorithmConfig` 默认值的覆写。后台场景 `7 → 8 → 9&10 → 11` 按 **① → ② → ③ → ④** 严格优先级单桶串行排空。
-
-| 类别 | # | 记忆场景 | 触发水位 / 调度优先级 | 对应 SDK 工具 | 并发约束 |
-| --- | --- | --- | --- | --- | --- |
-| **前台（5）** | 1 | **会话记忆抽取** | 达 `10` 轮 / `14000` 字 / 空闲 `600s` / `import_end` / `manual`（带 `5` 轮历史） | `extract_session_memories` | 不同会话可并发；同桶落库串行 |
-| | 2 | **记忆写入** | Agent / 用户显式调用 | `write_memory` | 同桶持互斥锁 |
-| | 3 | **记忆更新与失效** | 管理页编辑 / 遗忘单条活跃记忆 | —（平台直接实现） | 同桶持互斥锁 |
-| | 4 | **手动记忆整理** | 用户选中 `2..20` 条不同活跃记忆 | `derive_memories` / `merge_source_memories` | 同桶持互斥锁 |
-| | 5 | **记忆检索** | Agent 检索记忆 | —（平台直接实现） | 只读可并发 |
-| **后台（7）** | 6 | **记忆消解** | 场景 1/2（`source`）或 4/11（`derived`）产出候选；召回 Top-`10`、余弦 `≥0.50` | `resolve_memory` + `merge_source_memories` / `merge_derived_memories` | 同桶**严格逐条串行** |
-| | 7 | **经验行为模式提取** | **后台 ①**：新增/更新活跃 `experience` 源（`fact`/`user_profile` 跳过直入就绪池） | `extract_behavior_pattern` | 单条幂等 |
-| | 8 | **派生记忆复核** | **后台 ②**：任意 `source` 变为 `inactive` 触发下游活跃 `derived`（依赖未完成 ① 的延后） | `review_derived_memory` | 单条独立事务 |
-| | 9 | **目录归类与快照** | **后台 ③**：任意记忆变更或有 `unassigned_ids`；每批 `≤8` 条（聚簇 `0.50`），Prompt `≤18000B` | `cluster_memories_for_catalog` → `plan_catalog_assignments` → `finalize_catalog_snapshot` | 同桶**严格串行** |
-| | 10 | **超限主题治理** | **嵌入后台 ③**：单主题活跃数 `>40`（运行配置 `50`）触发压缩（`≥0.80`，每批 `2..12` 条）；仍超且同域主题 `<15`（配置 `25`）触发 1→2 拆分（子组 `≥10`） | `cluster_topic_memories_for_merge` → `merge_source_memories` → `propose_topic_split` → `assign_split_topic_members` | 同桶**严格串行** |
-| | 11 | **记忆自动派生** | **后台 ④**：`ready_source_ids >= 30` 且 ①②③ 均空；同域 Top-`50`（`0.55/0.65/0.92`）、跨域 Top-`50`（行为 `>0.70` 且正文 `<0.60`）；组 `2..20` 条；结论 `from_refs >= 2` | `cluster_in_domain_sources` + `cluster_cross_domain_experiences` → `derive_memories` | 逐组派生，单条产物立即可见 |
-| | 12 | **常驻目录渲染** | Agent 对话开始前；预算 `catalog_max_bytes = 8000B` | `render_catalog_summary` | 只读可并发 |
-
----
-
-### 3.2 前台场景使用样例（场景 1 – 5）
-
-#### 场景 1：会话记忆抽取
-- **触发水位**：新增消息累计 `≥ 10` 个用户轮次，或渲染长度 `≥ 14000` 字符，或空闲 `≥ 600s`，或会话结束（`import_end`）/ 手动触发（`manual`）。
-- `idle_timeout` 未传 `elapsed_idle_seconds` 表示宿主已确认超时。跨请求续传时应提供稳定的 `message_id`；缺省生成的临时 ID 仅在本次调用内有效。`remaining_messages` 保留未处理的原文，由宿主按原消息权限保存。
-```python
-res = extract_session_memories(
-    session_id, session_date, new_messages, trigger_reason, user_id, config,
-    history=recent_5_turns, memory_tool_names=MEMORY_TOOLS, llm=call_llm, hooks=hooks,
+from aidev_memory.enums import MemoryLayer, MemoryType, OrganizeRoute, ResolveAction, ReviewAction, UpdateMode
+from aidev_memory.exceptions import MemorySDKError, InvalidInputError, InvalidOptionsError, UpstreamCallError
+from aidev_memory.protocols import (
+    AlgorithmConfig,
+    EmbedInvoker,
+    LLMInvoker,
+    LLMRequest,
+    MemoryDraft,
+    MemoryInput,
+    OrderedMap,
+    RuntimeHooks,
 )
-for cand in res.candidates:
-    resolve_and_commit(cand)  # 见场景 6（source 分支）
-# 候选全部幂等提交后，原子确认已消费 ID 并保存尾部；失败时保留原游标。
-platform.commit_session_progress(session_id, res.consumed_message_ids, res.remaining_messages)
+from aidev_memory.telemetry import LLMAttempt
 ```
 
-#### 场景 2：记忆写入
-- **触发水位**：Agent 或用户显式写入即触发（传 `type` 无 LLM；不传 `type` 走 LLM 规范化抽取）。
-```python
-candidates = write_memory(
-    user_id, content, config, type=opt_type, details=opt_details,
-    conditions=opt_conditions, llm=call_llm, hooks=hooks,
-)
-for cand in candidates:
-    resolve_and_commit(cand)  # 见场景 6（source 分支）
-```
+### 2.1 核心记忆扁平模型（`MemoryInput` 与 `MemoryDraft`）
 
-#### 场景 3：记忆更新与失效（平台直接实现，不调 SDK）
-- **触发水位**：管理页单条编辑或遗忘即触发（不走消解）。
-- **平台落库约定**：校验目标活跃与字段上限后单事务提交——更新时建新版本、旧版标 `inactive(updated)`（源记忆新版 `from_refs=[old_id]`，派生记忆沿用 `from_refs` 并追加支撑源 `to_refs`）；失效时旧版标 `inactive(deleted)`。若目标为 `source`，下游依赖派生入 `review_pending`（触发场景 8）。
+所有契约均为 `@dataclass(frozen=True)`，统一采用与工程模型对齐的**平铺字段**，已剥离全部平台存储专属字段；传入的空白字符串 `""` 会自动归一化为 `None`。
 
-#### 场景 4：手动记忆整理（派生或合并）
-- **触发水位**：用户选中 `2..20` 条互不重复的活跃记忆，按 `invalidate_sources` 分流：
-```python
-if not invalidate_sources:  # 手动派生：保留原记忆
-    sources = platform.expand_to_unique_active_sources(user_id, selected_ids)
-    if len(sources) >= config.dream_min_sources:  # 至少 2 条不同活跃源
-        group = DreamSourceGroup(derive_mode="in_domain", target_types=["user_profile", "experience"],
-                                 sources=[s.memory_id for s in sources])
-        for cand in derive_memories(group, sources, user_id, config, llm=call_llm, hooks=hooks):
-            resolve_and_commit(cand)  # 见场景 6（derived 分支）
-else:                       # 手动合并：前台限定同类型，先预览后落库
-    drafts = merge_source_memories(platform.pair_items(selected_ids), config,
-                                   allowed_types=[same_type], llm=call_llm, hooks=hooks)
-    if user_confirmed(drafts):  # 仅将草稿实际引用的旧项标为 inactive(merged)
-        platform.commit_merge_drafts(user_id, drafts)
-```
+| 模型 | 用途 | 字段清单 | 关键约束与 `embed_text` 向量化规则 |
+|---|---|---|---|
+| **`MemoryInput`** | 传入已有活跃记忆 | `memory_id`, `layer`, `memory_type`, `content`, `details`, `conditions`, `derive_mode`, `from_refs`, `created_at`, `citation_count`, `last_cited_at` | `created_at` / `last_cited_at` 须带时区（自动转 UTC）；`embed_text` 对 `experience` 自动拼接 `f"{content}\n{conditions}"`，对 `fact` **仅取 `content`（不混入 `details` 原文）** |
+| **`MemoryDraft`** | SDK 产出的待落库草稿 | `layer`, `memory_type`, `content`, `details`, `conditions`, `derive_mode`, `from_refs` | `source` 层不带 `derive_mode`；`derived` 层仅允许 `user_profile` / `experience`、必带 `derive_mode` 且 `from_refs` 非空；仅 `fact` 可带 `details`，仅 `experience` 可带 `conditions` |
 
-#### 场景 5：记忆检索（平台直接实现，不调 SDK）
-- **触发水位**：Agent 发起记忆检索时直接调用平台现有检索方案，不调用独立 SDK 检索工具。
+### 2.2 外部回调、运行钩子与双层短句柄机制
+
+| 协议 / 类型 | 签名 / 核心字段 | 说明 |
+|---|---|---|
+| **`LLMInvoker`** | `Callable[[LLMRequest], str]` | 单次同步模型调用回调（`LLMRequest` 含 `prompt_name`, `system_prompt`, `user_prompt`）。**底层客户端须设 `max_retries=0`**，超时或网关异常直接抛出，由 SDK 统一控制退避重试与输出兜底 |
+| **`EmbedInvoker`** | `Callable[[Sequence[str]], Sequence[Sequence[float]]]` | 可选批量向量化回调。仅在复合服务缺失预计算向量时按需补算；传 `None` 时自动走确定性无向量降级，**工程侧无需伪造 `[1.0]` 假向量** |
+| **`RuntimeHooks`** | `check_cancelled`, `fatal_exceptions`, `map_ordered`, `on_llm_attempt` | 支持取消穿透、致命异常零重试透传、多批次有序并发执行（`OrderedMap`）与单次尝试遥测上报 |
+| **`LLMAttempt`** | `prompt_name`, `attempt`, `status`, `duration_seconds`, `prompt_bytes`, `raw_valid`, `fallbacks_applied` | 单次模型调用的监控指标事件（对齐 `aidev_rag.telemetry`，仅用于耗时/重试/兜底命中率上报，天生不含提示词或记忆原文，不做文本脱敏）；仅当模型原始输出未经任何兜底修复一次通过校验时 `raw_valid=True` |
+
+**双层短句柄处理机制（已全量内置）**：
+1. **LLM 调用内局部短句柄（SDK 自动托管，开发零感知）**：所有 Prompt 调用前自动通过 `build_short_handles` 将真实 UUID 映射为紧凑短句柄（源/通用记忆 `m1..mN`、待合并派生记忆 `d1..dK`、目录领域 `d1..dM`、目录主题 `t1..tK`、新候选固定 `"candidate"`），校验通过后自动还原为真实 `memory_id`，既省 Token 又根绝长 UUID 抄写幻觉。
+2. **Agent 对话级目录短句柄（`ToolHandleMap`）**：传给 `CatalogService.render_summary(..., handle_map=hmap)` 时，将常驻目录中的长 ID 渲染为 `d1`/`t1`；Agent 调用浏览或限域检索工具时，宿主通过 `hmap.resolve("t1", "t")` 还原真实 `topic_id`。
+
+### 2.3 提示词默认语言、多语言配置与内置 LLM 输出兜底策略
+
+- **默认使用中文提示词**：所有服务在不传 `config` 或使用 `AlgorithmConfig()` 时，**默认使用中文 Prompt（`prompt_language=PromptLanguage.ZH`）** 与中文字符预算及固定画像域名 `"用户画像"`；如需英文提示词，推荐调用 `AlgorithmConfig.for_language("en", **overrides)`，一键切换英文 Prompt、英文画像域名 `"User Profile"` 与英文约 2 倍字符上限预设。
+- **全量同步 `aidev-memory` 的 13 项校验期兜底 + 2 项业务降级**：
+
+| 兜底层级 | 策略名称 | 自动修复 / 降级行为 |
+|---|---|---|
+| **JSON 解析兜底**<br>*(单次调用内免重试修复，记入 `fallbacks_applied`)* | `strip_markdown_fence` / `extract_trailing_json` / `append_missing_closing_brace` | 剥离 ```` ```json ```` 代码块围栏、剥离前置解释文本提取尾部 JSON、补全末尾漏写的单个右花括号 `}` |
+| **顶层容器兜底** | `unwrap_singleton_list` / `wrap_list_container` / `wrap_singleton_memory` | 单对象被外包 `[{...}]` 时解包；单列表任务返回裸数组 `[...]` 时补齐根键；`source_memory_merge` 返回裸单对象 `{...}` 时包装为 `{"memories": [{...}]}` |
+| **任务字段兜底** | `fill_review_rewrite_type` / `ignore_resolve_extra_keys` / `normalize_non_source_update_mode` | 复核改写省略固定 `type` 时回填；消解忽略多余 `thought`/`reason` 等字段；非 `source UPDATE` 误填 `update_mode` 时自动置 `None` |
+| **目录与长度/子项兜底** | `ignore_empty_catalog_group` / `dedup_single_catalog_assignment` / `soft_truncate_chars` / `drop_invalid_items` | 忽略空 `memory_ids: []` 分组；单条重放重复归类取首项落位；字段 `<= 1.5x` 上限时按自然句界软截断；列表抽取/派生仅剔除违规单条、保留同批合法项 |
+| **重试耗尽业务降级** | `PartialCatalogPlan` 拆单重放 / `fallback_catalog_summary` | 目录规划批次耗尽重试仍部分失败时，先保留合法分组再将残余项**逐条拆单重放**（仍失败入 `unassigned_ids`）；节点摘要耗尽重试时保留旧摘要或确定性截断兜底 |
+
+### 2.4 枚举与异常体系速查
+
+- **`aidev_memory.enums`（全部继承 `StrEnum`，天然与裸字符串相等兼容）**：`MemoryLayer`（`source` / `derived`）、`MemoryType`（`user_profile` / `fact` / `experience`）、`DeriveMode`（`in_domain` / `cross_domain`）、`ResolveAction`（`ADD` / `UPDATE` / `SKIP`）、`UpdateMode`（`append` / `modify`）、`ReviewAction`（`RETAIN` / `UPDATE` / `INVALIDATE`）、`OrganizeRoute`（`derive` / `merge`）、`SessionRole`、`SessionTrigger`、`CatalogMode`、`PromptLanguage`、`PromptName`、`AttemptStatus`。
+- **`aidev_memory.exceptions`（纯单继承树，唯一根异常 `MemorySDKError`）**：
+  - `InvalidOptionsError`：`AlgorithmConfig` / `RerankOptions` / `RuntimeHooks` 配置非法；
+  - `InvalidInputError`：运行期入参字段组合、时区或向量维度非法；
+  - `PromptValidationError`：模型输出经内置兜底修复后仍违反结构或业务约束；
+  - `UpstreamCallError`：模型调用耗尽重试预算（保留 `prompt_name`、`last_error` 与 `__cause__`）；
+  - `CatalogCoverageError`：目录快照定稿时未能无重无漏覆盖预期活跃记忆集。
 
 ---
 
-### 3.3 后台场景使用样例（场景 6 – 12）
+## 3. `SessionMemoryService`（会话压缩与记忆抽取）
 
-#### 场景 6：记忆消解（共用子流程 `resolve_and_commit`，区分 `source` / `derived`）
-- **触发水位**：每次产出新候选即逐条串行执行；按 `cand.embed_text` 同层同类 Dense 召回 Top-`10`、余弦 `≥ 0.50` 过滤（归一化全等免 LLM 直 `SKIP`，无达标项免 LLM 直 `ADD`）。
+内聚 `preprocess_session` 与 `extract_session_memories` 两个流程。原生支持 OpenAI 拆分式 `role="tool"` 消息与工程侧内联 `SessionToolCall.result_text` 写法，自动跳过 `role="system"` 并默认裁掉首部未配对非 `user` 残片。
+
 ```python
-def resolve_and_commit(cand: MemoryCandidate) -> None:
-    cand_vec = platform.embed([cand.embed_text])[0]
-    matches, match_vecs = platform.recall_same_layer_type(user_id, cand.layer, cand.type, cand_vec, top_k=10)
-    dec = resolve_memory(cand, cand_vec, matches, match_vecs, config, llm=call_llm, hooks=hooks)
+from aidev_memory.enums import SessionRole, SessionTrigger
+from aidev_memory.protocols import SessionCompressResult, SessionExtractResult, SessionMessage, SessionToolCall
+from aidev_memory.services.session import SessionMemoryService
 
-    if dec.action == "ADD":
-        platform.commit_add(user_id, cand)
-    elif dec.action == "UPDATE":
-        target = next(m for m in matches if m.memory_id == dec.target_memory_id)
-        if cand.layer == "source":  # 源记忆更新分流
-            (draft,) = merge_source_memories([(target.memory_id, target), ("candidate", cand)],
-                                             config, target_type=cand.type, llm=call_llm, hooks=hooks)
-            platform.commit_update_source(user_id, target, draft.body, cand.source_session_ids)
-        else:                       # 派生记忆更新分流：补取双方活跃支撑源并集并重选 from_refs
-            srcs, b_vecs, c_vecs = platform.load_active_sources_union(user_id, target.from_refs, cand.from_refs)
-            draft = merge_derived_memories(cand.type, cand.derive_mode or target.derive_mode,
-                                           [(target.memory_id, target), ("candidate", cand)], srcs,
-                                           config, behavior_vectors=b_vecs, content_vectors=c_vecs, llm=call_llm, hooks=hooks)
-            platform.commit_update_derived(user_id, target, draft.body, draft.from_refs)
+
+class SessionMemoryService:
+    def __init__(self, config: AlgorithmConfig | None = None) -> None: ...
+
+    def extract(
+        self,
+        messages: Sequence[SessionMessage],
+        *,
+        llm: LLMInvoker,
+        session_date: str | None = None,  # YYYY-MM-DD，用于锚定相对时间
+        history: Sequence[SessionMessage] = (),  # 历史轮次上下文（默认截取最近 5 轮指代消解）
+        trigger_reason: SessionTrigger | str = SessionTrigger.MANUAL,
+        elapsed_idle_seconds: float | None = None,  # trigger_reason="idle_timeout" 时校验是否 >= 600s
+        internal_message_ids: Iterable[str] = (),  # 需剔除的内部消息 ID
+        memory_tool_names: Iterable[str] = (),  # 需过滤防回环的记忆读写工具名
+        no_detail_message_ids: Iterable[str] = (),  # 命中后压制当批 fact.details 抽取的消息 ID
+        drop_leading_non_user: bool = True,
+        hooks: RuntimeHooks | None = None,
+    ) -> SessionExtractResult: ...
+
+    def compress(self, messages: Sequence[SessionMessage], **kwargs) -> SessionCompressResult: ...
 ```
 
-> **后台 Worker 调度规则**：单桶持维护锁，先消费变更事件并刷新 `memory / behavior` 索引，再按 **① 场景 7 → ② 场景 8 → ③ 场景 9 & 10 → ④ 场景 11** 严格优先级挑选 1 个任务执行并持久化检查点；单任务失败隔离记录，继续推进其他无关待办。
+- **使用建议**：常规链路直接调 **`extract(...)`** 一站式完成压缩封批与源记忆抽取；仅当宿主需在网关侧先纯计算切批落盘、再投递异步 Worker 抽取时，才单独调用 `compress(...)`。
+- **产出与落库**：`result.candidates` 返回 `0..N` 条 `MemoryDraft(layer="source")`；`result.consumed_message_ids` 返回本轮已封批消费的消息 ID，宿主据此组装会话 `evidence_refs` 并保留 `result.remaining_messages` 等待下轮封批。
 
-#### 场景 7（后台优先级 ①）：经验行为模式提取
-- **触发水位**：新增或更新活跃 `source` 且 `type == "experience"` 时入 `behavior_pending`（`fact`、`user_profile` 直接跳过进入 `ready_source_ids`）。
 ```python
-draft = extract_behavior_pattern(exp_record, config, llm=call_llm, hooks=hooks)
-vec = platform.embed([draft.behavior_pattern])[0] if draft.behavior_pattern else None
-platform.save_behavior_and_index(user_id, draft, vec)  # 空结果也保存防重抽
-platform.mark_ready(user_id, exp_record.memory_id)     # 转入 ready_source_ids
+session_svc = SessionMemoryService()
+res = session_svc.extract(
+    [
+        SessionMessage(role=SessionRole.USER, content="网关限流统一改成 2000 QPS", message_id="msg-1"),
+        SessionMessage(
+            role=SessionRole.ASSISTANT,
+            content="已更新网关限流配置",
+            message_id="msg-2",
+            tool_calls=(SessionToolCall(tool_name="apply_cfg", arguments='{"qps":2000}', result_text="applied"),),
+        ),
+    ],
+    llm=call_llm,
+    session_date="2026-06-15",
+    memory_tool_names=("memory_search", "memory_read"),
+)
+# res.candidates -> 0..N 条 source 草稿，逐条送入 MemoryIngestionService.resolve()
 ```
 
-#### 场景 8（后台优先级 ②）：派生记忆复核
-- **触发水位**：任意 `source` 变为 `inactive`（`updated / merged / deleted`）时，依赖它的活跃 `derived` 入 `review_pending`（若其依赖项仍在 `behavior_pending` 则延后）。
-- 跨域复核和派生合并校验证据时，`behavior_vectors` 与 `content_vectors` 必须同时传入。未加载时传 `None` 会报错；空映射表示已完成查询且没有有效向量，不能用来代替查询失败。
+---
+
+## 4. `MemoryIngestionService`（显式写入、工具规范渲染与记忆消解）
+
+负责显式写入准备（`prepare_write`）、面向平台写入/更新工具 `description` 的记忆类型与形成规范渲染（`memory_write_guide`，纯计算零 LLM），以及全链路所有新候选草稿（会话抽取、显式写入、自动 Dream 派生）的统一**记忆消解**（`resolve`，命中 `UPDATE` 时会在内部自动完成源/派生合并子流程）。
+
 ```python
-# 平台沿 derived.from_refs 的 updated/merged 双向版本链 BFS 追溯活跃后继（遇 deleted 停止）
-eligible = platform.trace_eligible_active_sources(user_id, derived)
-b_vecs, c_vecs = platform.load_cross_vectors_if_needed(user_id, derived, eligible)
-plan = review_derived_memory(derived, eligible, config,
-                             behavior_vectors=b_vecs, content_vectors=c_vecs, llm=call_llm, hooks=hooks)
-platform.commit_review(user_id, derived, plan)  # RETAIN 刷 from_refs / UPDATE 建新版 / INVALIDATE 置失效
+from aidev_memory.protocols import DerivedSourceBundle, ResolveResult
+from aidev_memory.services.ingestion import MemoryIngestionService
+
+
+class MemoryIngestionService:
+    def __init__(self, config: AlgorithmConfig | None = None) -> None: ...
+
+    def memory_write_guide(
+        self,
+        *,
+        memory_types: Sequence[MemoryType | str] | None = None,  # None 表示全部三类；按需可只渲染子集
+    ) -> str: ...
+
+    def prepare_write(
+        self,
+        content: str,
+        *,
+        memory_type: MemoryType | str | None = None,  # 指定时免 LLM 出 1 条；为 None 时调 LLM 抽 1..N 条
+        details: str | None = None,  # 仅 memory_type="fact" 可传
+        conditions: str | None = None,  # 仅 memory_type="experience" 可传
+        write_date: str | None = None,
+        llm: LLMInvoker | None = None,
+        hooks: RuntimeHooks | None = None,
+    ) -> tuple[MemoryDraft, ...]: ...
+
+    def resolve(
+        self,
+        candidate: MemoryDraft,
+        recalled_matches: Sequence[MemoryInput],  # 宿主按同桶 + 同 layer + 同 memory_type 召回的 Top-10 活跃记忆
+        *,
+        llm: LLMInvoker,
+        candidate_vector: Sequence[float] | None = None,
+        match_vectors: Mapping[str, Sequence[float]] | None = None,
+        embed: EmbedInvoker | None = None,
+        load_derived_sources: Callable[[str], DerivedSourceBundle] | None = None,
+        now: datetime | None = None,
+        hooks: RuntimeHooks | None = None,
+    ) -> ResolveResult: ...
 ```
 
-#### 场景 9 & 10（后台优先级 ③）：目录归类与快照 + 超限主题治理
-- **场景 9 触发水位**：任意记忆新增/更新/失效或存在未归类 `unassigned_ids`（或全量 `rebuild`）；分批 `≤ 8` 条（聚类阈值 `0.50`），单批 user 消息 `≤ 18000B`（超限时召回 Top-`30` 候选主题）。增量的 `pending` 包含上轮仍活跃的未归类记忆；全量时包含所有活跃记忆。
-- **场景 10 触发水位**：目录归类后、发布快照前，单主题活跃数 `> 40`（运行配置 `50`；增量模式仅检查本轮新增落位主题）→ 先压缩（余弦 `≥ 0.80`，按自然周每批 `2..12` 条）→ 压缩后仍超阈值且同域主题数 `< 15`（运行配置 `25`）时同级 1→2 拆分（两组均 `≥ 10` 条才生效，不建三级目录）。
+- **`resolve` 三种决策产出与宿主落库动作**：
+  - `action == "SKIP"`：`final_draft=None`（`0` 条），无需写库。
+  - `action == "ADD"`：`final_draft` 为 `1` 条新草稿，直接新增落库（若为 `source + experience` 则入 P1 `behavior_pending`，其他 `source` 入 `ready_source_ids`，并标记目录变更 P3）。
+  - `action == "UPDATE"`：`resolve` 内部自动执行合并子流程并输出新版本 `final_draft`（`1` 条），宿主将 `target_memory_id` 旧记录置为 `superseded` 失效并写入新记录：
+    - **`source` 且 `update_mode == "append"`（增量补充减负）**：写事务内将依赖旧源的活跃 `derived.from_refs` **静默换绑至新源 ID**，**跳过 P2 `review_pending`**；且仅当旧源尚未被 Dream 消费时就地替换 `ready_source_ids`（不净增 30 条 Dream 水位）。
+    - **`source` 且 `update_mode == "modify"`（覆写纠错）**：将依赖旧源的活跃 `derived` 入队 P2 `review_pending` 复核。
+    - **`derived` 更新**：SDK 仅在命中 `derived UPDATE` 时按需调用一次 `load_derived_sources(target_memory_id)` 拉取旧派生与新候选的活跃支撑源合集完成内部合并与支撑源重选，未命中不触发额外查库。
+
 ```python
-# 步骤 1：增量从基线剔除失效成员，全量重建从空树开始。
-baseline = platform.get_latest_catalog(user_id)
-pending, p_vecs, expected_ids, removed_ids = platform.prepare_catalog_inputs(user_id, mode, changed_ids)
-tree = CatalogWorkTree() if mode == "rebuild" else CatalogWorkTree.from_snapshot(baseline, removed_ids=removed_ids)
-batches = cluster_memories_for_catalog(pending, p_vecs, config)
-unassigned = []
-for pool, groups in (("ordinary", batches.ordinary_batches), ("profile", batches.profile_batches)):
-    for ids in groups:
-        step = plan_catalog_assignments(tree, pool, platform.get_items(user_id, ids), config,
-                                        candidate_topic_ids=platform.recall_topics_if_large(user_id, tree, ids),
-                                        llm=call_llm, hooks=hooks)
-        tree, unassigned = step.tree, unassigned + step.unassigned_ids
+ingest_svc = MemoryIngestionService()
 
-# 步骤 2：超限主题先压缩，仍超限再拆分。
-oversized = tree.oversized_topics(config.catalog_topic_compact_threshold, mode) if config.catalog_topic_govern_enabled else []
-for topic in oversized:
-    recs, vecs = platform.load_topic_members_and_vectors(user_id, topic.memory_ids)
-    for merge_ids in cluster_topic_memories_for_merge(recs, vecs, config):
-        try:
-            drafts = merge_source_memories(platform.pair_items(merge_ids), config,
-                                           allowed_types=topic.allowed_merge_types, llm=call_llm, hooks=hooks)
-        except LLMError:
-            platform.record_failed_merge(merge_ids)
-            continue
-        added, removed = platform.commit_merge_drafts(user_id, drafts)
-        tree.replace_topic_members(topic.topic_id, removed=removed, added=added)
-        expected_ids = (expected_ids - set(removed)) | set(added)
-    if topic.size > config.catalog_topic_compact_threshold and tree.can_split(topic, config.catalog_domain_max_topics):
-        recs, vecs = platform.load_topic_members_and_vectors(user_id, topic.memory_ids)
-        split = propose_topic_split(topic.name, recs, tree.sibling_names(topic), config, llm=call_llm, hooks=hooks)
-        if split.split:
-            pa, pb = platform.embed([split.topic_a.embed_text, split.topic_b.embed_text])
-            assign = assign_split_topic_members(topic.memory_ids, vecs, pa, pb)
-            if assign.accepted:
-                tree.apply_topic_split(topic.topic_id, split.topic_a, assign.group_a, split.topic_b, assign.group_b)
+# 平台注册 Agent 写入/更新工具时，拉取带动态字符上限的记忆类型与写入要求拼入 tool description
+tool_description = "显式写入或更新记忆。\n" + ingest_svc.memory_write_guide()
 
-# 步骤 3：删空节点、按需刷新摘要并按基线 CAS 发布。
-res = finalize_catalog_snapshot(tree, user_id, platform.load_summary_items(user_id, tree),
-                                unassigned, expected_ids, baseline=baseline, config=config, llm=call_llm, hooks=hooks)
+drafts = ingest_svc.prepare_write("2026-06-15 确认网关限流阈值为 2000 QPS", memory_type=MemoryType.FACT)
+outcome = ingest_svc.resolve(drafts[0], recalled_top10, llm=call_llm)
+```
+
+---
+
+## 5. `MemoryDerivationService`（行为提取、手动/自动派生与复核）
+
+严格分离前台**手动记忆整理/派生**（`derive_manually`）与后台**自动 Dream 聚类派生**（`derive_automatically`），并包含前置经验行为提取（`extract_behavior`）与下游源失效复核（`review_derived`）。
+
+```python
+from aidev_memory.protocols import AutoDeriveResult, BehaviorDraft, ManualDeriveResult, ReviewPlan
+from aidev_memory.services.derivation import MemoryDerivationService
+
+
+class MemoryDerivationService:
+    def __init__(self, config: AlgorithmConfig | None = None) -> None: ...
+
+    # 1. [后台 P1] 经验源行为模式提取（非 experience 源免 LLM 直接返回 behavior_pattern=None）
+    def extract_behavior(
+        self,
+        source: MemoryInput,
+        *,
+        llm: LLMInvoker,
+        hooks: RuntimeHooks | None = None,
+    ) -> BehaviorDraft: ...
+
+    # 2. [前台手动整理] 选中 2..20 条活跃记忆：按 invalidate_sources 分流「派生」与「失效合并」
+    def derive_manually(
+        self,
+        selected_sources: Sequence[MemoryInput],
+        *,
+        llm: LLMInvoker,
+        invalidate_sources: bool = False,
+        target_types: Sequence[MemoryType | str] | None = None,
+        allowed_merge_types: Sequence[MemoryType | str] | None = None,
+        derived_to_sources: Mapping[str, Sequence[MemoryInput]] | None = None,
+        min_sources: int | None = None,
+        now: datetime | None = None,
+        hooks: RuntimeHooks | None = None,
+    ) -> ManualDeriveResult: ...
+
+    # 3. [后台 P4] 自动 Dream 同域+跨域聚类与逐组容错派生
+    def derive_automatically(
+        self,
+        seed_source_ids: Sequence[str],
+        pool_sources: Sequence[MemoryInput],
+        *,
+        llm: LLMInvoker,
+        content_vectors: Mapping[str, Sequence[float]] | None = None,
+        behavior_vectors: Mapping[str, Sequence[float]] | None = None,
+        cross_seed_neighbors: Mapping[str, Sequence[str]] | None = None,
+        embed: EmbedInvoker | None = None,
+        enable_in_domain: bool = True,
+        enable_cross_domain: bool = True,
+        isolate_group_errors: bool = True,
+        min_sources: int | None = None,
+        hooks: RuntimeHooks | None = None,
+    ) -> AutoDeriveResult: ...
+
+    # 4. [后台 P2] 源记忆修改/失效后的下游派生两阶段复核
+    def review_derived(
+        self,
+        derived: MemoryInput,
+        eligible_sources: Sequence[MemoryInput],
+        *,
+        llm: LLMInvoker,
+        behavior_vectors: Mapping[str, Sequence[float]] | None = None,
+        content_vectors: Mapping[str, Sequence[float]] | None = None,
+        hooks: RuntimeHooks | None = None,
+    ) -> ReviewPlan: ...
+```
+
+### `derive_manually` 按 `invalidate_sources` 分流与产出规则
+
+| `invalidate_sources` | 返回 `route` | 执行流程与适用场景 | 产出草稿与精确数量 | 原记忆状态（防误删机制） |
+|---|---|---|---|---|
+| **`False`**<br>*(默认：原记忆不失效)* | `"derive"` | 调用 `dream_derive` 归纳跨事件规律（若勾选含 `derived` 记忆，通过 `derived_to_sources` 传入其关联活跃 `source`） | `MemoryDraft(layer="derived")`：**`0..N` 条**（模型认为所选记忆缺乏可抽象规律、不符合派生条件，或有效源不足 2 条时，会返回 **`0` 条**） | 原记忆全部保留有效：`invalidated_ids=()`, `untouched_ids` 为全部所选 ID |
+| **`True`**<br>*(原记忆置为失效)* | `"merge"` | 调用 `source_memory_merge` 将同事项记忆整合去重（输入可混合 `source` 与 `derived`） | `MemoryDraft(layer="source")`：**`0..N` 条**（存在同事项可合组时产出 `1..N` 条；**模型认为所选记忆彼此无关、不符合合并条件时，同样可能返回 `0` 条**） | **仅实际合入草稿 `from_refs` 的记忆**进入 `invalidated_ids`（宿主置为 `merged` 失效）；返回 `0` 条时 `invalidated_ids=()`，所有原记忆均留在 `untouched_ids` 保持有效 |
+
+> **开发接入澄清（空结果属正常业务语义）**：无论是**手动派生**（`invalidate_sources=False`）还是**手动合并**（`invalidate_sources=True`），当模型判断所选记忆不符合派生或合并条件时，**均有概率正常返回 `0` 条草稿（`res.drafts == ()`）**。此时 `res.invalidated_ids` 为空，原记忆全部保留在 `res.untouched_ids` 中保持有效；工程接口与管理台前端应将其视为正常业务结果（友好提示“所选记忆暂不符合派生/合并条件，未生成新记忆且原记忆无变更”），切勿当作异常报错或误将原记忆置为失效。
+
+```python
+deriv_svc = MemoryDerivationService()
+
+# 手动派生（保留原记忆有效 -> 产出 0..N 条 derived 草稿）
+res_derive = deriv_svc.derive_manually([src_1, src_2], llm=call_llm, invalidate_sources=False)
+
+# 手动失效合并（合入同事项记忆并将被消费原记忆列入 invalidated_ids -> 产出 0..N 条 source 草稿，均不满足合并条件时为 0 条）
+res_merge = deriv_svc.derive_manually([src_1, src_2, unrelated_src], llm=call_llm, invalidate_sources=True)
+```
+
+---
+
+## 6. `CatalogService`（两级目录一站式更新与常驻渲染）
+
+将「基线失效剔除 → 普通池/画像池余弦聚类与滚动规划（含失败拆单重放）→ 超限主题阶段 1 按周压缩 + 阶段 2 `1 -> 2..6` FPS 拆分与异常原子回滚 → 自底向上摘要刷新与覆盖校验定稿」完整收口为一站式 **`update(...)`** 方法，并提供 L0 常驻 6 级字节降级渲染 **`render_summary(...)`**。
+
+```python
+from aidev_memory.enums import CatalogMode
+from aidev_memory.protocols import CatalogSnapshot, CatalogSnapshotResult, CompactCommitResult
+from aidev_memory.services.catalog import CatalogService, ToolHandleMap
+
+
+class CatalogService:
+    def __init__(self, config: AlgorithmConfig | None = None) -> None: ...
+
+    def update(
+        self,
+        active_records: Sequence[MemoryInput],
+        *,
+        llm: LLMInvoker,
+        baseline: CatalogSnapshot | None = None,
+        mode: CatalogMode | str = CatalogMode.INCREMENTAL,  # "incremental" 增量更新 | "rebuild" 全量重建
+        vectors: Mapping[str, Sequence[float]] | None = None,
+        embed: EmbedInvoker | None = None,
+        recall_candidate_topics: Callable[[CatalogWorkTree, Sequence[MemoryInput]], Sequence[str]] | None = None,
+        on_compact_merge: Callable[[str, Sequence[MergedSourceDraft]], CompactCommitResult] | None = None,
+        enable_compact: bool = True,
+        enable_split: bool = True,
+        render_summary: bool = True,
+        now: datetime | None = None,
+        hooks: RuntimeHooks | None = None,
+    ) -> CatalogSnapshotResult: ...
+
+    def render_summary(
+        self,
+        snapshot: CatalogSnapshot | None,
+        *,
+        ranked_domain_ids: Sequence[str] | None = None,
+        max_bytes: int | None = None,
+        handle_map: ToolHandleMap | None = None,
+    ) -> str: ...
+```
+
+- **超限主题阶段 1 压缩回调要点**：当二级主题活跃成员数超过 `catalog_topic_compact_threshold`（默认 `40`）时，阶段 1 会将该主题下高相似的 **`source` 与 `derived` 记忆一并按自然周合并**为新的 `MergedSourceDraft`。宿主在 `on_compact_merge(topic_id, drafts)` 中落库新 `source` 记录时，须将 `draft.from_refs` 覆盖的所有输入记忆（无论原层级是 `source` 还是 `derived`）统一置为 `merged` 失效，并返回 `CompactCommitResult(added_records, removed_ids, added_vectors)`。
+
+```python
+cat_svc = CatalogService()
+
+# 一步完成增量规划 + 超限主题先压后拆 + 摘要刷新与快照定稿
+res = cat_svc.update(
+    active_records,
+    baseline=latest_snapshot,
+    vectors=record_vectors,
+    on_compact_merge=commit_topic_compaction_to_db,
+    llm=call_llm,
+)
 if res.changed:
-    platform.publish_catalog_cas(user_id, expected_baseline=baseline, snapshot=res.snapshot)
-```
+    save_catalog_snapshot(res.snapshot, res.rendered_summary)
 
-#### 场景 11（后台优先级 ④）：记忆自动派生（同域 + 跨域）
-- **触发水位**：`len(ready_source_ids) >= 30`（`dream_trigger_distinct_sources`）且无 ①②③ 待办；同域召回 Top-`50`（粗聚 `0.55` / 簇 `>12` 细分 `0.65` / 去重 `0.92` / 组 `2..20` 条）；跨域仅针对 `experience` 源召回 Top-`50`（行为 `>0.70` 且正文 `<0.60` / 组 `2..20` 条）；每条派生结论 `from_refs >= 2`。
-```python
-seeds = sorted(state.ready_source_ids)
-groups = cluster_in_domain_sources(seeds, platform.recall_in_domain_vectors(user_id, seeds, top_k=50), config)
-exp_seeds = platform.filter_active_experience_ids(user_id, seeds)
-nbrs, b_vecs, c_vecs = platform.recall_cross_domain_vectors(user_id, exp_seeds, top_k=50)
-groups += cluster_cross_domain_experiences(exp_seeds, nbrs, b_vecs, c_vecs, config)
-
-for group in groups:
-    for cand in derive_memories(group, platform.get_items(user_id, group.sources), user_id, config, llm=call_llm, hooks=hooks):
-        resolve_and_commit(cand)          # 见场景 6（derived 分支）
-        platform.flush_memory_index(user_id)  # 即时投影供后续分组消解去重
-platform.consume_dream_seeds(user_id, seeds)
-```
-
-#### 场景 12：常驻目录渲染
-- **触发水位**：Agent 对话开始前或每轮组装上下文时触发；输出严格受 `catalog_max_bytes = 8000B` 控制。
-```python
-snapshot = platform.get_latest_catalog(user_id)
-ranked_domains = platform.rank_domains_by_query(user_id, snapshot, query) if query else None
-handles = ToolHandleMap()  # 由平台在同会话、同桶内复用，不跨用户共享
-catalog_text = render_catalog_summary(snapshot, config, ranked_domain_ids=ranked_domains, max_bytes=8000,
-                                      handle_map=handles)
+# 在线对话按当前查询相关性优先排序一级领域并生成会话级 d1/t1 短句柄目录
+hmap = ToolHandleMap()
+l0_text = cat_svc.render_summary(res.snapshot, ranked_domain_ids=["dom-arch"], handle_map=hmap)
 ```
 
 ---
 
-## 附：平台事务与验收红线
+## 7. `RetrievalRerankService`（检索融合与活跃度重排）
 
-1. **原子提交与冲突保护**：正式 `memory_id` 与时间戳由平台生成；新版本、旧版 `status/invalid_reason`、`from_refs/to_refs` 双向引用、幂等回执与索引待办须同事务提交，提交前复验权限、活跃态与目录基线。
-2. **契约对齐**：以合成样本 + 固定 `now` + 按请求内容匹配的假 `LLMInvoker` 回放，验证候选、消解动作、合并正文、引用、聚类分组与目录快照。平台接入另行验证事务幂等、取消不落库和冲突处理。
+纯标准库计算服务（零 LLM 调用），接收工程侧召回的检索分数与记忆活跃度指标（引用次数、创建时间、最近引用时间），重算活跃度分、综合排序分与最终名次。
 
-## 4. 协作边界、评审门禁与版本发布
+```python
+from aidev_memory.protocols import RankedMemory, RerankOptions, RetrievalCandidate
+from aidev_memory.services.retrieval import RetrievalRerankService
 
-### 4.1 独立版本与解耦发版
 
-- 本包已排除在仓库根 `make release_versions VERSION=...` 批量升版之外，避免与 `aidev-agent` / 模板强绑定。
-- 单独升版命令（在仓库根目录执行）：
+class RetrievalRerankService:
+    def __init__(self, config: AlgorithmConfig | None = None) -> None: ...
 
-```bash
-make release_versions aidev_memory_version=0.0.1rc2
+    def rerank(
+        self,
+        candidates: Sequence[RetrievalCandidate],
+        *,
+        top_k: int | None = None,
+        now: datetime | None = None,
+        options: RerankOptions | None = None,
+    ) -> tuple[RankedMemory, ...]: ...
+
+    def compute_activity(
+        self,
+        *,
+        citation_count: int = 0,
+        created_at: datetime | None = None,
+        last_cited_at: datetime | None = None,
+        now: datetime | None = None,
+        options: RerankOptions | None = None,
+    ) -> float: ...
+
+    @staticmethod
+    def fuse_rrf(
+        channels: Mapping[str, Sequence[str]],
+        weights: Mapping[str, float] | None = None,
+        *,
+        k: int = 60,
+    ) -> dict[str, float]: ...
 ```
 
-- 对应脚本 `scripts/update_versions.py --aidev-memory-version <version>` 仅同步更新 `src/plugins/aidev_memory/pyproject.toml` 与 `src/plugins/aidev_memory/aidev_memory/__init__.py` 中的 `__version__`。
-- 发布走独立 CI 流水线（测试 → 构建 wheel → 归档 → 按开关发布），基线版本与 `rc` 预发布号独立递增，平台侧按精确版本号升级与按版本号快速回退止血。
+- **重排口径（严格对齐 `aidev-memory` `search_read`）**：
+  - 先按 `retrieval_score` 降序排列，以段首分数 `anchor` 为基准，将相对分差在 `rel_tie_tolerance`（默认 `5%`，即 `anchor - score <= 0.05 * anchor`）内的候选划为同一近似等价段，段内按无 TTL 活跃度分 `activity_score` 降序破平，防止高引用但低相关的旧记忆越级压过显著更相关的结果；
+  - 每条结果同时输出与最终名次严格单调一致、与原始检索分同量纲的重算分 `final_score = anchor * (1 - tol + tol * activity_score)`，无论是 RRF 分数还是向量余弦分均无需额外归一化即可直接使用。
 
-### 4.2 两档评审门禁
-
-1. **纯策略与 Prompt 迭代**（不改动工具与回调签名、不破坏持久化模型字段与枚举兼容）：
-   - 算法侧自主评审、合入并触发独立发包；通过离线基准测试与单测门禁即可。
-2. **契约与持久化模型变更**（修改工具或回调签名、增删/改名持久化字段或状态枚举）：
-   - 须**算法 + 平台工程联合评审**，遵守向后兼容两步发布（先兼容旧字段/签名，待平台适配升级后再清理）；
-   - 须通过平台侧安装真实 wheel 的 SDK 契约回归测试。
-
-### 4.3 权责闭环
-
-- **效果质量**：召回率、抽取准确率、去重/合并质量、Dream 派生价值与 Prompt 策略由算法侧负责。
-- **线上 SLA 与治理**：延迟、可用性、租户/桶隔离、全量审批、配额/成本闸门与故障回退由平台工程负责；异常时平台优先按包版本回退止血，再协同定位算法问题。
+```python
+rerank_svc = RetrievalRerankService()
+fused = rerank_svc.fuse_rrf({"dense": ["m1", "m2"], "bm25": ["m2", "m3"]}, weights={"dense": 1.0, "bm25": 0.8})
+ranked = rerank_svc.rerank(
+    [
+        RetrievalCandidate(
+            memory_id=mid,
+            retrieval_score=score,
+            citation_count=meta[mid].citation_count,
+            created_at=meta[mid].created_at,
+            last_cited_at=meta[mid].last_cited_at,
+        )
+        for mid, score in fused.items()
+    ],
+    top_k=10,
+)
+```
 
 ---
 
-## 5. 本地开发与验证
+## 8. 工程宿主接入核对清单与版本迁移
+
+### 8.1 工程宿主接入 6 条核心注意事项
+
+1. **锁外执行 SDK，短锁乐观提交**：所有含 `llm` / `embed` 回调的 SDK 工具必须在数据库事务与分布式桶锁**之外**调用；拿到草稿后再进短锁校验目标记录 `revision` / `status` 并落库。
+2. **脱敏与平台字段归属后台**：SDK 不做正则脱敏且不收发 `user_id` / `bucket_id` / `session_id`；消息入队前与草稿落库前统一走后台脱敏网关，并由宿主绑定分桶与可见性字段。
+3. **`source UPDATE(append)` 静默换绑减负**：命中 `update_mode == "append"` 时，宿主在写事务内将下游活跃 `derived.from_refs` 静默换绑至新源 ID，跳过入队 `review_pending`，且不净增已消费源的 Dream 累计水位。
+4. **目录阶段 1 压缩不限 `source` 层**：实现 `CatalogService.update(..., on_compact_merge=...)` 回调时，不要过滤排除 `layer == "derived"` 的被合并输入项。
+5. **缺失向量直接传 `None`**：单条记录尚未完成异步向量化时直接传 `None` 或省略对应向量键，切勿伪造 `[1.0]` 假向量。
+6. **生产日志严禁打印明文**：日志与监控仅记录 `LLMAttempt` 指标字段及记忆 ID/条数统计，严禁打印会话消息、记忆正文/明细或提示词原文。
+
+### 8.2 从 `0.0.1rc2` 升级至 `0.0.1rc3` 接口迁移对照表
+
+| `0.0.1rc2` 旧原子接口 / 模型 | `0.0.1rc3` 新服务门面 / 模型 | 核心升级点 |
+|---|---|---|
+| `MemoryItem`（嵌套 `MemoryBody`） / `MemoryCandidate` / `CatalogSnapshot(user_id)` | `protocols.MemoryInput` / `MemoryDraft` / `CatalogSnapshot` | 全面拍平为扁平字段（`memory_type`, `content`, `details`, `conditions`, `citation_count`, `last_cited_at`），彻底剥离 `user_id`、`session_id` 等平台字段 |
+| `extract_session_memories(...)` | `SessionMemoryService.extract(...)` / `.compress(...)` | 原生兼容内联 `result_text`、`role="system"` 过滤与首部非 `user` 残片裁剪；移除 SDK 侧脱敏 |
+| `write_memory(...)` | `MemoryIngestionService.prepare_write(...)` | 返回零平台字段的 `tuple[MemoryDraft, ...]` |
+| `resolve_memory` + `merge_source_memories(targeted)` + `merge_derived_memories` | `MemoryIngestionService.resolve(...)` | 统一为记忆消解入口（内部隐藏源/派生合并子流程）；新增 `length_usage` 注入、`update_mode`（`append`/`modify`）、`fact` 明细免重写拼接与派生源按需延迟加载 |
+| `extract_behavior_pattern(...)` | `MemoryDerivationService.extract_behavior(...)` | 非 `experience` 源免 LLM 自动返回 `None` |
+| `derive_memories`（手动场景）+ `merge_source_memories(free)` | `MemoryDerivationService.derive_manually(..., invalidate_sources=...)` | 统一手动整理入口（对齐 `memory_organize`）：`False` 走派生产出 `0..N` 条 `derived`；`True` 走合并产出 `0..N` 条 `source` 并返回 `invalidated_ids` |
+| `cluster_in_domain_sources` + `cluster_cross_domain_experiences` + `derive_memories` | `MemoryDerivationService.derive_automatically(...)` | 内聚同域+跨域聚类与单组异常隔离（无可用向量时不硬凑伪同域簇） |
+| `review_derived_memory(...)` | `MemoryDerivationService.review_derived(...)` | 两阶段复核与跨域双阈值守卫 |
+| `CatalogWorkTree` + `cluster_*` + `plan_catalog_assignments` + `propose_topic_split` + `assign_split_topic_members` + `finalize_catalog_snapshot` | `CatalogService.update(...)` | **8 合 1 一站式更新**：废弃旧二分原型向量分配，升级为 `source+derived` 联合压缩 + `1 -> 2..6` FPS 拆分（画像域解限）+ `fixed` 重分配 + 原子回滚 |
+| `render_catalog_summary(...)` | `CatalogService.render_summary(...)` + `ToolHandleMap` | 标题行新增 `[N]` 记忆条数标注 |
+| （工程侧自行维护 `domain/scoring.py`） | `RetrievalRerankService.rerank(...)` / `.fuse_rrf(...)` / `.compute_activity(...)` | 标准化的检索分 + 无 TTL 活跃度重排打分与多路 RRF 融合 |
+
+---
+
+## 9. 本地开发与验证
+
+在插件目录 `src/plugins/aidev_memory` 下执行：
 
 ```bash
-cd src/plugins/aidev_memory
-
-# 安装开发依赖（Python >= 3.11）
-make init
-
-# 代码检查与格式校验
-make lint
-
-# 运行单元测试（Mock 模型、合成向量与零框架依赖 AST 守卫）
-make test
-
-# 构建 sdist 与 wheel 产物
-make build
+make init    # 初始化开发虚拟环境
+make test    # 运行全量离线单元测试
+make lint    # 运行 ruff 代码规范与格式检查（对齐仓库根 pyproject.toml）
+make build   # 构建 wheel / sdist 分发包
 ```
+
+- **SDK 单测已覆盖**：包根零泄露与单向分层依赖 AST 检查、全部 13 套双语 Prompt 与 `memory_types` 的物理多行格式与 SHA-256 指纹锁死、扁平契约强类型校验、13 项输出兜底与 2 项业务降级、重试退避与异常穿透、NumPy/纯 Python 向量运算一致性、五大服务全部主分支与回滚边界。
+- **宿主联调验收范围（不在无状态 SDK 单测内）**：后台敏感信息脱敏网关、真实 LLM/Embedding 网关鉴权与限流、MySQL/Milvus 事务与分布式桶锁并发冲突重试、Celery 异步队列调度。

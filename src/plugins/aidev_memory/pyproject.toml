@@ -1,9 +1,9 @@
 [project]
 name = "aidev_memory"
-version = "0.0.1rc2"
-description = "Storage-independent AIDev memory algorithm SDK"
+version = "0.0.1rc3"
+description = "AIDev 单桶无状态记忆算法 SDK"
 authors = [
-    {name = "tencentblueking"}
+    {name = "tencentblueking"},
 ]
 license = {text = "MIT"}
 readme = "readme.md"
@@ -16,10 +16,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
-dependencies = [
-    "pydantic>=2.11.7,<3",
-    "PyYAML>=6.0",
-]
+dependencies = []
 
 [project.optional-dependencies]
 numpy = ["numpy>=1.26"]
@@ -53,7 +50,6 @@ ignore = ["PERF401", "E501"]
 quote-style = "double"
 
 [tool.ruff.lint.isort]
-# 测试按已安装的独立 SDK 导入，与仓库根目录 pre-commit 的分组一致。
 known-third-party = ["aidev_memory"]
 section-order = [
     "future",
@@ -67,3 +63,4 @@ relative-imports-order = "closest-to-furthest"
 [tool.pytest.ini_options]
 addopts = "-vv --maxfail=2 --disable-pytest-warnings"
 testpaths = ["tests"]
+pythonpath = ["."]
