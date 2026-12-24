@@ -12,7 +12,13 @@ from .resolver import decide_resolution, filter_recalled_matches
 from ...enums import DeriveMode, MemoryLayer, MemoryType, PromptName, ResolveAction
 from ...exceptions import InvalidInputError, InvalidOptionsError
 from ...packages.fallbacks import apply_soft_char_limit
-from ...packages.prompting import TYPES, invoke_prompt, rows_to_source_drafts, validate_extracted_memories
+from ...packages.prompting import (
+    TYPES,
+    invoke_prompt,
+    render_memory_type_specs,
+    rows_to_source_drafts,
+    validate_extracted_memories,
+)
 from ...packages.text_utils import join_details
 from ...protocols._validation import check_enum, check_nonblank_str, check_optional_str, check_utc_datetime
 from ...protocols.config import AlgorithmConfig
@@ -53,7 +59,7 @@ class MemoryIngestionService:
         *,
         memory_types: Sequence[MemoryType | str] | None = None,
     ) -> str:
-        """渲染可注入平台写入/更新工具 description 的记忆类型描述与记忆形成要求（纯计算，不调 LLM）。"""
+        """拼接并展开与算法同源的记忆写作规范（common + 指定类型边界与输出格式，自动注入字符上限），供平台注入工具 description。"""
         if memory_types is None:
             selected_types: tuple[MemoryType, ...] = (
                 MemoryType.USER_PROFILE,
@@ -73,65 +79,7 @@ class MemoryIngestionService:
                 raise InvalidInputError("memory_types 不能为空")
             selected_types = tuple(parsed)
 
-        cfg = self._config
-        if cfg.prompt_language.value == "en":
-            type_lines = {
-                MemoryType.USER_PROFILE: (
-                    f"- user_profile: Lasting attributes, preferences, or habits of the current user "
-                    f"(exclude one-off task requests and other people). content <= {cfg.profile_content_max_chars} chars "
-                    f'in third person (e.g. "The user ..."); omit details and conditions.'
-                ),
-                MemoryType.FACT: (
-                    f"- fact: Concrete events, objective facts, decisions, task status/outcomes, or info about others "
-                    f"(do not state unexecuted plans or guesses as verified facts). content <= {cfg.fact_content_max_chars} chars "
-                    f"in third person; fill details (<= {cfg.fact_details_max_chars} chars) in structured form "
-                    f"(tables, code, configs, command outputs, multi-line plans) only when needed beyond content, "
-                    f"otherwise omit; omit conditions."
-                ),
-                MemoryType.EXPERIENCE: (
-                    f"- experience: Reusable methods, standards, user corrections, or pitfalls with clear triggers and outcomes. "
-                    f"content <= {cfg.experience_content_max_chars} chars organized with Scenario / Approach "
-                    f"(optional Verification / Caution); fill conditions (<= {cfg.experience_conditions_max_chars} chars) "
-                    f"only for shared prerequisites across the whole method, otherwise omit; omit details."
-                ),
-            }
-            sections = [
-                "Memory Types & Field Rules:",
-                *(type_lines[item] for item in selected_types),
-                "Extraction & Writing Requirements:",
-                "- Keep each memory standalone on one independently queryable claim; replace vague pronouns with explicit subjects (e.g. 'the user' or concrete names).",
-                "- Stay faithful to evidence: preserve proper nouns, exact numbers, units, and explicit dates; do not invent details or do mental arithmetic totals.",
-                "- For explicit writes without specifying memory_type, pass raw text in content for automatic classification and splitting; when specifying memory_type or updating an existing memory, follow the type boundaries, formats, and character limits above.",
-            ]
-            return "\n".join(sections)
-
-        type_lines_zh = {
-            MemoryType.USER_PROFILE: (
-                f"- user_profile（用户画像）：记录当前用户本人稳定的身份属性及长期偏好/习惯"
-                f"（不含单次临时要求与他人信息）；content ≤ {cfg.profile_content_max_chars} 字符，"
-                f"使用第三人称陈述（如「用户的〈属性〉是〈值〉」「用户在〈场景〉时〈偏好/习惯〉」）；不填 details 和 conditions。"
-            ),
-            MemoryType.FACT: (
-                f"- fact（事实）：记录具体发生或已确立的客观事实、决策约束、任务进展/结果及他人信息"
-                f"（不得将未执行计划或猜测写成已验证事实）；content ≤ {cfg.fact_content_max_chars} 字符，"
-                f"第三人称写明主旨与关键时间/数值；仅当正文写不全且需原样留存表格、代码、配置、命令输出或多行计划时"
-                f"结构化填写 details（≤ {cfg.fact_details_max_chars} 字符），否则省略；不填 conditions。"
-            ),
-            MemoryType.EXPERIENCE: (
-                f"- experience（经验）：记录同类情境下可复用的方法、操作规范、修正要求或有明确触发条件与后果的避坑教训；"
-                f"content ≤ {cfg.experience_content_max_chars} 字符，按「场景：」「做法：」（选填「验证：」「注意：」）组织；"
-                f"仅在整套方法依赖共同前提（环境/版本/范围）时填写 conditions（≤ {cfg.experience_conditions_max_chars} 字符），否则省略；不填 details。"
-            ),
-        }
-        sections_zh = [
-            "记忆类型与字段规范：",
-            *(type_lines_zh[item] for item in selected_types),
-            "记忆抽取与写入要求：",
-            "- 独立自包含：每条记忆聚焦单一可独立检索或更新的命题，用明确主体（“用户”或具体人名/系统名）替换“它/这个/刚才”等含混指代。",
-            "- 忠实证据与时间：保留原始专名、精确数值、单位与明确日期，不编造未提及细节，不对多笔原始数值自行心算汇总。",
-            "- 写入与更新口径：写入时若未指定 memory_type，可直接传纯文本 content 由后端自动分类拆分；显式指定 memory_type 或更新已有记忆时，严格遵守上述类型边界、正文格式与字符上限。",
-        ]
-        return "\n".join(sections_zh)
+        return render_memory_type_specs(tuple(item.value for item in selected_types), self._config)
 
     def prepare_write(
         self,

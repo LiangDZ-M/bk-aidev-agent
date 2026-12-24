@@ -785,6 +785,24 @@ def _format_user_input_body(prompt_name: str, payload: Mapping[str, Any] | str, 
     return "\n\n".join(blocks) or empty
 
 
+def render_memory_type_specs(
+    content_types: Sequence[str],
+    config: AlgorithmConfig,
+) -> str:
+    """按配置语言与字符上限展开共享记忆类型规范（common + 指定类型列表），与提示词渲染保持完全同源。"""
+    language = config.prompt_language.value
+    if language not in MEMORY_TYPE_SPECS:
+        raise InvalidInputError(f"记忆类型规范缺少语言 {language}")
+    specs = MEMORY_TYPE_SPECS[language]
+    require_object(specs, _CONTENT_FORMAT_KEYS)
+    text = "\n\n".join(specs[key] for key in ("common", *content_types))
+    for placeholder in set(_PLACEHOLDER_RE.findall(text)):
+        if placeholder not in _LIMITS:
+            raise InvalidInputError(f"未知提示词占位符：{placeholder}")
+        text = text.replace("{" + placeholder + "}", str(getattr(config, placeholder)))
+    return text
+
+
 def render_prompt_messages(
     prompt_name: PromptName,
     templates: Mapping[str, str],

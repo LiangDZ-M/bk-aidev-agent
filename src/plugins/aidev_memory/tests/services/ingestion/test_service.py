@@ -63,25 +63,31 @@ def test_prepare_write_structured_and_unstructured() -> None:
 def test_memory_write_guide_bilingual_limits_and_subset() -> None:
     zh_svc = MemoryIngestionService(AlgorithmConfig(profile_content_max_chars=240, fact_details_max_chars=3600))
     zh_guide = zh_svc.memory_write_guide()
-    assert "user_profile（用户画像）" in zh_guide
-    assert "fact（事实）" in zh_guide
-    assert "experience（经验）" in zh_guide
-    assert "240" in zh_guide
-    assert "3600" in zh_guide
-    assert "记忆抽取与写入要求：" in zh_guide
+    assert "#### 记忆正文通用写作规范" in zh_guide
+    assert "#### 记忆类型：user_profile（用户画像）" in zh_guide
+    assert "#### 记忆类型：fact（事实）" in zh_guide
+    assert "#### 记忆类型：experience（经验）" in zh_guide
+    assert "上限 240 字符" in zh_guide
+    assert "落盘上限 3600 字符" in zh_guide
+    assert "{profile_content_max_chars}" not in zh_guide
+    assert "{fact_details_max_chars}" not in zh_guide
 
     exp_only = zh_svc.memory_write_guide(memory_types=(MemoryType.EXPERIENCE,))
-    assert "experience（经验）" in exp_only
-    assert "user_profile（用户画像）" not in exp_only
-    assert "fact（事实）" not in exp_only
+    assert "#### 记忆正文通用写作规范" in exp_only
+    assert "#### 记忆类型：experience（经验）" in exp_only
+    assert "#### 记忆类型：user_profile（用户画像）" not in exp_only
+    assert "#### 记忆类型：fact（事实）" not in exp_only
 
     en_svc = MemoryIngestionService(AlgorithmConfig.for_language("en"))
     en_guide = en_svc.memory_write_guide()
-    assert "Memory Types & Field Rules:" in en_guide
-    assert "Extraction & Writing Requirements:" in en_guide
+    assert "#### General Memory Writing Rules" in en_guide
+    assert "#### Memory Type: user_profile" in en_guide
+    assert "#### Memory Type: fact" in en_guide
+    assert "#### Memory Type: experience" in en_guide
     assert "600" in en_guide
     assert "6000" in en_guide
     assert "800" in en_guide
+    assert "{fact_content_max_chars}" not in en_guide
     assert not any("\u4e00" <= ch <= "\u9fff" for ch in en_guide)
 
     with pytest.raises(InvalidInputError):

@@ -199,7 +199,7 @@ res = session_svc.extract(
 
 ## 4. `MemoryIngestionService`（显式写入、工具规范渲染与记忆消解）
 
-负责显式写入准备（`prepare_write`）、面向平台写入/更新工具 `description` 的记忆类型与形成规范渲染（`memory_write_guide`，纯计算零 LLM），以及全链路所有新候选草稿（会话抽取、显式写入、自动 Dream 派生）的统一**记忆消解**（`resolve`，命中 `UPDATE` 时会在内部自动完成源/派生合并子流程）。
+负责显式写入准备（`prepare_write`）、面向平台写入/更新工具 `description` 的同源记忆写作规范拼接（`memory_write_guide`，直接按配置语言与字符上限展开 `memory_types` 的通用写作规范及各类型边界与输出格式，纯计算零 LLM），以及全链路所有新候选草稿（会话抽取、显式写入、自动 Dream 派生）的统一**记忆消解**（`resolve`，命中 `UPDATE` 时会在内部自动完成源/派生合并子流程）。
 
 ```python
 from aidev_memory.protocols import DerivedSourceBundle, ResolveResult
